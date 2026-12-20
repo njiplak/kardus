@@ -1,0 +1,29 @@
+# Compiled binaries
+/kardus
+/kardus-mcp
+/git-remote-kardus
+/bin/
+/dist/
+
+# Go test and coverage outputs
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Kardus local overrides and secret files
+kardus.local.yml
+.env
+.env.*
+!.env.example
+
+# Signing keys (never commit minisign secret keys)
+minisign.key
+*.key
+
+# OS and editor artifacts
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
