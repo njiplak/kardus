@@ -38,7 +38,7 @@ func (a *app) runClone(ctx context.Context, sourceBox, targetBox, snapName strin
 			return err
 		}
 	}
-	bt, err := a.resolveBox(sourceBox)
+	bt, err := a.resolveExistingBox(sourceBox)
 	if err != nil {
 		return err
 	}
@@ -49,6 +49,11 @@ func (a *app) runClone(ctx context.Context, sourceBox, targetBox, snapName strin
 		return err
 	}
 
+	if snapName != "" {
+		a.infof("Cloning box %s (snapshot %s) -> %s on %s...", bt.box.Identity.Box, snapName, targetBox, loc.host)
+	} else {
+		a.infof("Cloning box %s -> %s on %s...", bt.box.Identity.Box, targetBox, loc.host)
+	}
 	var res protocol.BoxCloneResult
 	if err := loc.rpc.Call(ctx, protocol.MethodBoxClone, protocol.BoxCloneParams{
 		Source:    bt.id(),

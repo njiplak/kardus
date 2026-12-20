@@ -10,10 +10,12 @@ import (
 	"ilzam.dev/kardus/internal/spec"
 )
 
-// TrustRecord stores the approved bare env names and network.allow domains for one repository path.
+// TrustRecord stores the approved bare env names, network.allow domains, and local manifest
+// content hash for one repository path.
 type TrustRecord struct {
-	EnvNames     []string `json:"env_names,omitempty"`
-	NetworkAllow []string `json:"network_allow,omitempty"`
+	EnvNames            []string `json:"env_names,omitempty"`
+	NetworkAllow        []string `json:"network_allow,omitempty"`
+	LocalManifestSHA256 string   `json:"local_manifest_sha256,omitempty"`
 }
 
 // TrustStore persists repository trust approvals at $XDG_STATE_HOME/kardus/trust.json.
@@ -86,17 +88,29 @@ func (ts *TrustStore) Check(req TrustRequirements) (missingEnv []string, missing
 	return missingEnv, missingAllow
 }
 
+// LocalPending reports whether req carries ./kardus.local.yml content that is not approved.
+// Any change to the file content needs a new approval.
+func (ts *TrustStore) LocalPending(req TrustRequirements) bool {
+	return req.LocalSHA256 != "" && ts.Records[canonicalRepoKey(req.RepoPath)].LocalManifestSHA256 != req.LocalSHA256
+}
+
 // RequireApproved verifies that req is already trusted, failing with ExitPolicyTrust (code 3)
 // when scripted modes (--json or kardus-mcp) encounter unapproved entries.
 func (ts *TrustStore) RequireApproved(req TrustRequirements) error {
 	missingEnv, missingAllow := ts.Check(req)
-	if len(missingEnv) == 0 && len(missingAllow) == 0 {
-		return nil
+	if len(missingEnv) > 0 || len(missingAllow) > 0 {
+		return spec.PolicyError(
+			fmt.Sprintf("project manifest requires trust approval (unapproved env: %v, unapproved network.allow: %v)", missingEnv, missingAllow),
+			nil,
+		)
 	}
-	return spec.PolicyError(
-		fmt.Sprintf("project manifest requires trust approval (unapproved env: %v, unapproved network.allow: %v)", missingEnv, missingAllow),
-		nil,
-	)
+	if ts.LocalPending(req) {
+		return spec.PolicyError(
+			fmt.Sprintf("local manifest %s is new or changed and requires trust approval (run kardus up interactively to review it)", req.LocalPath),
+			nil,
+		)
+	}
+	return nil
 }
 
 // Approve merges the newly approved sets into the repository record and writes trust.json
@@ -111,6 +125,9 @@ func (ts *TrustStore) Approve(req TrustRequirements) error {
 		rec := ts.Records[key]
 		rec.EnvNames = sortedUnion(rec.EnvNames, req.EnvNames)
 		rec.NetworkAllow = sortedUnion(rec.NetworkAllow, req.NetworkAllow)
+		if req.LocalSHA256 != "" {
+			rec.LocalManifestSHA256 = req.LocalSHA256
+		}
 		ts.Records[key] = rec
 		return ts.write()
 	})

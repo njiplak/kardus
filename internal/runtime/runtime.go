@@ -21,6 +21,9 @@ const (
 	ProxyAlias      = "kardus-proxy"
 	ProxyURL        = "http://kardus-proxy:3128"
 	AgentMountPath  = "/run/kardus-bin/kardus"
+	// ExecTokenEnv tags the processes of one "kardus run" command so the host agent can
+	// stop them after the client disconnects (see ExecOptions.StopOnCancel).
+	ExecTokenEnv = "KARDUS_EXEC_ID"
 )
 
 // EnvVar is one KEY=VALUE pair loaded from /run/kardus/env.
@@ -40,9 +43,13 @@ type ExecOptions struct {
 	// AgentSocket, when non-empty, sets SSH_AUTH_SOCK inside the container to a relayed
 	// tmpfs Unix socket path (trusted internal path, never from /run/kardus/env).
 	AgentSocket string
-	Stdin       io.Reader
-	Stdout      io.Writer
-	Stderr      io.Writer
+	// StopOnCancel tags the command with ExecTokenEnv and, when ctx ends before the command
+	// exits, stops every box process that carries the tag. podman exec leaves the exec'd
+	// process running when its own client is killed.
+	StopOnCancel bool
+	Stdin        io.Reader
+	Stdout       io.Writer
+	Stderr       io.Writer
 }
 
 // Driver manages containers, networks, firewall lifecycle, secrets tmpfs, and exec calls on a host.
@@ -65,7 +72,7 @@ type Driver interface {
 	// FirewallMissing lists running Kardus containers without namespace firewall rules.
 	FirewallMissing(ctx context.Context) ([]string, error)
 	// Layer 2 operations: snapshots, rollback, clone, idle inspection, and image pre-warming.
-	Snapshot(ctx context.Context, id, snapName, snapDir string) (protocol.SnapshotRecord, error)
+	Snapshot(ctx context.Context, id, snapName, snapDir string, force bool) (protocol.SnapshotRecord, error)
 	ListSnapshots(ctx context.Context, id, snapDir string) ([]protocol.SnapshotRecord, error)
 	Rollback(ctx context.Context, id, snapName, snapDir string, createReq protocol.BoxCreateParams) (protocol.StatusResult, error)
 	Clone(ctx context.Context, sourceID, snapName, targetBox, snapDir string, sourceCreate protocol.BoxCreateParams) (protocol.BoxCloneResult, error)

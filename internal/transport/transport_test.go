@@ -2,8 +2,10 @@ package transport
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -56,6 +58,7 @@ func TestSSHCommandLine(t *testing.T) {
 	if err := os.WriteFile(fake, []byte("#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done\nexit 3\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	socketFallbackBase = t.TempDir()
 	s := &SSH{Binary: fake, ControlPath: filepath.Join(dir, "ctl", "%C")}
 	res, err := Output(context.Background(), s, "dev@vps.example:2222", []string{"uname", "-s", "-m"}, nil)
 	if err != nil {
@@ -63,7 +66,7 @@ func TestSSHCommandLine(t *testing.T) {
 	}
 	args := strings.Split(strings.TrimSpace(string(res.Stdout)), "\n")
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"-o ControlMaster=auto", "-o ControlPath=" + s.ControlPath, "-p 2222", "-T -- dev@vps.example uname -s -m"} {
+	for _, want := range []string{"-o ControlMaster=auto", "-o ControlPath=" + s.controlPath(), "-p 2222", "-T -- dev@vps.example uname -s -m"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("ssh argv %q missing %q", joined, want)
 		}
@@ -71,7 +74,7 @@ func TestSSHCommandLine(t *testing.T) {
 	if res.ExitCode != 3 {
 		t.Fatalf("exit code = %d", res.ExitCode)
 	}
-	if info, err := os.Stat(filepath.Join(dir, "ctl")); err != nil || info.Mode().Perm() != 0o700 {
+	if info, err := os.Stat(filepath.Dir(s.controlPath())); err != nil || info.Mode().Perm() != 0o700 {
 		t.Fatalf("control dir: %v %v", info, err)
 	}
 
@@ -81,5 +84,47 @@ func TestSSHCommandLine(t *testing.T) {
 	}
 	if _, err := s.OpenStream(context.Background(), "-oProxyCommand=sh", []string{"true"}, nil); spec.ExitCode(err) != spec.ExitUsageConfig {
 		t.Fatalf("option injection target accepted: %v", err)
+	}
+}
+
+// ssh can exit 0 while a helper child (ProxyCommand, a ControlPersist master) still holds
+// its stderr pipe. WaitDelay then ends the wait, and that must stay a success, not exit -1.
+func TestStreamSucceedsWhenHelperKeepsStderrOpen(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "ssh")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nsleep 2 >&2 &\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := &SSH{Binary: fake, ControlPath: filepath.Join(dir, "ctl", "%C")}
+	var stderr strings.Builder
+	st, err := s.OpenStream(context.Background(), "dev@vps.example", []string{"true"}, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, st.Stdout())
+	if err := st.Wait(); err != nil {
+		t.Fatalf("Wait = %v, want nil after a successful exit", err)
+	}
+}
+
+// A control path too long for sun_path falls back to a private short directory, and to no
+// connection sharing when that directory belongs to someone else.
+func TestControlPathFallsBackWhenTooLong(t *testing.T) {
+	base := t.TempDir()
+	socketFallbackBase = base
+	short := &SSH{ControlPath: "/c/%C"}
+	if got := short.controlPath(); got != "/c/%C" {
+		t.Fatalf("short controlPath = %q", got)
+	}
+	long := &SSH{ControlPath: "/" + strings.Repeat("d", 60) + "/%C"}
+	want := filepath.Join(base, "kardus-ssh-"+strconv.Itoa(os.Getuid()), "%C")
+	if got := long.controlPath(); got != want {
+		t.Fatalf("long controlPath = %q, want %q", got, want)
+	}
+	if err := os.Chmod(filepath.Dir(want), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := long.controlPath(); got != "none" {
+		t.Fatalf("controlPath with a non-private fallback dir = %q, want none", got)
 	}
 }

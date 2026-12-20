@@ -196,7 +196,7 @@ func (d *Driver) FirewallMissing(ctx context.Context) ([]string, error) {
 	return d.MissingFirewall, nil
 }
 
-func (d *Driver) Snapshot(ctx context.Context, id, snapName, snapDir string) (protocol.SnapshotRecord, error) {
+func (d *Driver) Snapshot(ctx context.Context, id, snapName, snapDir string, force bool) (protocol.SnapshotRecord, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	b, err := d.box(id)
@@ -205,6 +205,9 @@ func (d *Driver) Snapshot(ctx context.Context, id, snapName, snapDir string) (pr
 	}
 	if b.Snapshots == nil {
 		b.Snapshots = map[string]protocol.SnapshotRecord{}
+	}
+	if _, ok := b.Snapshots[snapName]; ok && !force {
+		return protocol.SnapshotRecord{}, spec.UsageError(fmt.Sprintf("snapshot %q already exists for box %s; pass --force to replace it", snapName, id), nil)
 	}
 	rec := protocol.SnapshotRecord{
 		SnapshotID: "localhost/kardus-snap-" + strings.TrimPrefix(id, "kardus-") + ":" + snapName,

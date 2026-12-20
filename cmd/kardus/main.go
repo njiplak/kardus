@@ -16,8 +16,13 @@ func main() {
 
 // run holds every deferred cleanup so main can exit with the returned code.
 func run() int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	// Restore default signal handling after the first interrupt so a second Ctrl-C exits immediately.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 
 	ioStreams := cli.IO{
 		In:  os.Stdin,

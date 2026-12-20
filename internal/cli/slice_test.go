@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -428,5 +429,113 @@ func TestAgentExecBadRequestPrintsBannerAndExits125(t *testing.T) {
 	code := Execute(context.Background(), []string{"agent", "exec", "--req", "!!!"}, IO{In: strings.NewReader(""), Out: &out, Err: &errb})
 	if code != spec.ExitRunSetup || !strings.HasPrefix(out.String(), "KARDUS-AGENT 1\n") {
 		t.Fatalf("agent exec bad request: code=%d stdout=%q", code, out.String())
+	}
+}
+
+// A repository can ship its own ./kardus.local.yml, so the file content needs trust approval,
+// and a local manifest that git tracks is refused outright.
+func TestLocalManifestNeedsTrustAndMustBeUntracked(t *testing.T) {
+	e := newSliceEnv(t)
+	e.addHost()
+	e.writeProject("version: 1\nproject: payments\nboxes:\n  dev:\n    image: docker.io/library/alpine:3.20\n")
+	secret := filepath.Join(e.dir, "workstation.env")
+	if err := os.WriteFile(secret, []byte("API_TOKEN=s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(e.proj, "kardus.local.yml")
+	localManifest := "version: 1\nboxes:\n  dev:\n    env_file: " + secret + "\n    network:\n      block_private: false\n"
+	if err := os.WriteFile(local, []byte(localManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scripted mode fails with exit 3 before any host call.
+	if code, _, errOut := e.run(e.projectArgs("up", "--json")...); code != spec.ExitPolicyTrust || !strings.Contains(errOut, "local manifest") {
+		t.Fatalf("up with unapproved local manifest: exit %d, want 3\n%s", code, errOut)
+	}
+	if len(e.host.Driver.Boxes) != 0 {
+		t.Fatalf("boxes on host = %d, want 0 before approval", len(e.host.Driver.Boxes))
+	}
+
+	// The prompt lists what the local manifest sets, and the approval is remembered.
+	ttyCheck = func(any) bool { return true }
+	e.stdin = "y\n"
+	code, _, errOut := e.run(e.projectArgs("up")...)
+	ttyCheck = func(any) bool { return false }
+	if code != 0 {
+		t.Fatalf("interactive up: exit %d\n%s", code, errOut)
+	}
+	for _, want := range []string{"env_file=" + secret, "network.block_private=false"} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("trust prompt does not show %q:\n%s", want, errOut)
+		}
+	}
+	e.mustRun(e.projectArgs("up", "--json")...)
+
+	// Any change to the file needs a new approval.
+	if err := os.WriteFile(local, []byte(localManifest+"    cpus: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := e.run(e.projectArgs("up", "--json")...); code != spec.ExitPolicyTrust {
+		t.Fatalf("up after local manifest change: exit %d, want 3\n%s", code, errOut)
+	}
+
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "kardus.local.yml"}} {
+		if out, err := exec.Command("git", append([]string{"-C", e.proj}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if code, _, errOut := e.run(e.projectArgs("config", "explain", "dev")...); code != spec.ExitPolicyTrust || !strings.Contains(errOut, "tracked by git") {
+		t.Fatalf("explain with tracked local manifest: exit %d, want 3\n%s", code, errOut)
+	}
+}
+
+// kardus rm removes the leftovers of a declared box whose container is gone, such as after
+// a failed rollback (bug_findings R1), instead of refusing with "does not exist yet".
+func TestRmRemovesLeftoversOfBoxWithoutContainer(t *testing.T) {
+	e := newSliceEnv(t)
+	e.addHost()
+	e.writeProject("version: 1\nproject: payments\nboxes:\n  dev:\n    image: docker.io/library/alpine:3.20\n")
+	e.mustRun(e.projectArgs("up", "--json")...)
+	for id := range e.host.Driver.Boxes {
+		delete(e.host.Driver.Boxes, id) // the container is gone, the state file stays
+	}
+	e.mustRun(e.projectArgs("rm", "dev", "--volumes")...)
+
+	// Once the leftovers are gone, rm reports the box as unknown on its host.
+	if code, _, errOut := e.run(e.projectArgs("rm", "dev")...); code != spec.ExitUsageConfig {
+		t.Fatalf("second rm: exit %d, want 2\n%s", code, errOut)
+	}
+}
+
+// kardus ls --all lists every box of the owner, so a broken ./kardus.yml must not block it.
+func TestLsAllIgnoresBrokenProjectManifest(t *testing.T) {
+	e := newSliceEnv(t)
+	e.addHost()
+	e.writeProject("")
+	if code, _, errOut := e.run(e.projectArgs("ls")...); code != spec.ExitUsageConfig {
+		t.Fatalf("ls with empty manifest: exit %d, want 2\n%s", code, errOut)
+	}
+	out := e.mustRun(e.projectArgs("ls", "--all")...)
+	if !strings.Contains(out, "PROJECT_ID") {
+		t.Fatalf("ls --all header lacks PROJECT_ID:\n%s", out)
+	}
+}
+
+// A clone is not declared in kardus.yml, so commands on it read the workdir from the host
+// state the box was created with (bug_findings R8), not the /workspace default.
+func TestCloneUsesSourceWorkdir(t *testing.T) {
+	e := newSliceEnv(t)
+	e.addHost()
+	e.writeProject("version: 1\nproject: payments\nboxes:\n  dev:\n    image: docker.io/library/alpine:3.20\n    workdir: /workspace/app\n    sync:\n      mode: manual\n")
+	e.mustRun(e.projectArgs("up", "--json")...)
+	e.mustRun(e.projectArgs("clone", "dev", "dev-exp", "--json")...)
+	e.mustRun(e.projectArgs("run", "dev-exp", "--", "pwd")...)
+	calls := e.host.Driver.ExecCalls()
+	last := calls[len(calls)-1]
+	if !slices.Equal(last.Opts.Command, []string{"pwd"}) || last.Opts.Workdir != "/workspace/app" {
+		t.Fatalf("run on clone used workdir %q (command %v), want /workspace/app", last.Opts.Workdir, last.Opts.Command)
 	}
 }

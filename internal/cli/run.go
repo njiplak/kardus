@@ -53,7 +53,7 @@ func setupFailure(err error) error {
 // runRun returns the exact remote exit code, 125 for setup failures, and 255 when the
 // connection drops mid-run.
 func (a *app) runRun(ctx context.Context, name string, command []string) error {
-	bt, err := a.resolveBox(name)
+	bt, err := a.resolveExistingBox(name)
 	if err != nil {
 		return setupFailure(err)
 	}
@@ -74,7 +74,13 @@ func (a *app) runRun(ctx context.Context, name string, command []string) error {
 		Command: command, LoadSecrets: true,
 	}, a.io.In, a.io.Out, a.io.Err)
 	if err != nil {
+		if ctx.Err() != nil {
+			return silentExit(130, "interrupted")
+		}
 		return setupFailure(err)
+	}
+	if ctx.Err() != nil {
+		return silentExit(130, "interrupted")
 	}
 	if r.Code == spec.ExitRunDisconnect || r.Code < 0 {
 		fmt.Fprintf(a.io.Err, "kardus: remote result unknown: connection to %s dropped while box %s ran the command\n", loc.host, bt.box.Identity.Box)

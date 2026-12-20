@@ -1,9 +1,12 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -112,7 +115,12 @@ func newAgentExecCmd(ioStreams IO) *cobra.Command {
 				fmt.Fprintf(ioStreams.Err, "kardus agent: %v\n", err)
 				return silentExit(spec.ExitRunSetup, err.Error())
 			}
-			code := agent.Exec(cmd.Context(), d, decoded, ioStreams.In, ioStreams.Out, ioStreams.Err)
+			ctx, cancel := context.WithCancel(cmd.Context())
+			defer cancel()
+			if f, ok := ioStreams.Out.(*os.File); ok {
+				go agent.WatchHangup(ctx, f, cancel)
+			}
+			code := agent.Exec(ctx, d, decoded, ioStreams.In, ioStreams.Out, ioStreams.Err)
 			return silentExit(code, fmt.Sprintf("command exited with code %d", code))
 		},
 	}
@@ -182,6 +190,25 @@ func newAgentProxyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&listen, "listen", runtime.ProxyListenAddr, "Listen address (host:port)")
 	cmd.Flags().StringVar(&specArg, "spec", "", "base64url JSON proxy spec")
 	_ = cmd.MarkFlagRequired("spec")
+	return cmd
+}
+
+func newAgentExecStopCmd() *cobra.Command {
+	var token string
+	cmd := &cobra.Command{
+		Use:    "exec-stop",
+		Short:  "Stop the box processes of one interrupted kardus run command (runs under podman unshare)",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if token == "" {
+				return spec.UsageError("--token is required", nil)
+			}
+			agent.StopTagged("/proc", token, 5*time.Second)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&token, "token", "", "Value of "+runtime.ExecTokenEnv+" to stop")
 	return cmd
 }
 

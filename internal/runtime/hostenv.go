@@ -13,6 +13,8 @@ var (
 	hostReservedEnvPrefixes = []string{
 		"LD_", "DYLD_", "CONTAINERS_", "CONTAINER_", "PODMAN_", "BUILDAH_", "STORAGE_",
 		"XDG_", "DBUS_", "SYSTEMD_", "LISTEN_", "SSL_", "LC_",
+		// Runtime-internal keys such as podman's _CONTAINERS_USERNS_CONFIGURED re-exec state.
+		"_",
 	}
 	hostReservedEnvNames = map[string]struct{}{
 		"PATH": {}, "HOME": {}, "TMPDIR": {}, "SHELL": {}, "USER": {}, "LOGNAME": {}, "IFS": {},

@@ -25,7 +25,8 @@ func newSnapCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 }
 
 func newSnapCreateCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
-	return &cobra.Command{
+	var force bool
+	cmd := &cobra.Command{
 		Use:   "create <box> <snap>",
 		Short: "Save the current filesystem and workspace state of a box as a named snapshot (zero secrets)",
 		Args:  cobra.ExactArgs(2),
@@ -34,9 +35,11 @@ func newSnapCreateCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return a.runSnapCreate(cmd.Context(), args[0], args[1])
+			return a.runSnapCreate(cmd.Context(), args[0], args[1], force)
 		},
 	}
+	cmd.Flags().BoolVar(&force, "force", false, "Replace an existing snapshot with the same name")
+	return cmd
 }
 
 func newSnapLsCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
@@ -69,11 +72,11 @@ func newSnapRollbackCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 	}
 }
 
-func (a *app) runSnapCreate(ctx context.Context, boxName, snapName string) error {
+func (a *app) runSnapCreate(ctx context.Context, boxName, snapName string, force bool) error {
 	if err := spec.ValidateName("snapshot", snapName); err != nil {
 		return err
 	}
-	bt, err := a.resolveBox(boxName)
+	bt, err := a.resolveExistingBox(boxName)
 	if err != nil {
 		return err
 	}
@@ -83,8 +86,9 @@ func (a *app) runSnapCreate(ctx context.Context, boxName, snapName string) error
 	if err != nil {
 		return err
 	}
+	a.infof("Creating snapshot %s of box %s on %s...", snapName, bt.box.Identity.Box, loc.host)
 	var rec protocol.SnapshotRecord
-	if err := loc.rpc.Call(ctx, protocol.MethodBoxSnapshot, protocol.BoxSnapshotParams{ID: bt.id(), Name: snapName}, &rec); err != nil {
+	if err := loc.rpc.Call(ctx, protocol.MethodBoxSnapshot, protocol.BoxSnapshotParams{ID: bt.id(), Name: snapName, Force: force}, &rec); err != nil {
 		return err
 	}
 	if a.flags.JSON {
@@ -95,7 +99,7 @@ func (a *app) runSnapCreate(ctx context.Context, boxName, snapName string) error
 }
 
 func (a *app) runSnapLs(ctx context.Context, boxName string) error {
-	bt, err := a.resolveBox(boxName)
+	bt, err := a.resolveExistingBox(boxName)
 	if err != nil {
 		return err
 	}
@@ -124,7 +128,7 @@ func (a *app) runSnapRollback(ctx context.Context, boxName, snapName string) err
 	if err := spec.ValidateName("snapshot", snapName); err != nil {
 		return err
 	}
-	bt, err := a.resolveBox(boxName)
+	bt, err := a.resolveExistingBox(boxName)
 	if err != nil {
 		return err
 	}
@@ -134,6 +138,7 @@ func (a *app) runSnapRollback(ctx context.Context, boxName, snapName string) err
 	if err != nil {
 		return err
 	}
+	a.infof("Rolling back box %s on %s to snapshot %s (stopping box, restoring /workspace, restarting)...", bt.box.Identity.Box, loc.host, snapName)
 	var res protocol.StatusResult
 	if err := loc.rpc.Call(ctx, protocol.MethodBoxRollback, protocol.BoxRollbackParams{ID: bt.id(), Name: snapName}, &res); err != nil {
 		return err

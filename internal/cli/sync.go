@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
@@ -83,7 +84,7 @@ func (a *app) localSyncDir(bt *boxTarget, override string) (string, error) {
 }
 
 func (a *app) runSyncPush(ctx context.Context, boxName, srcOverride string) error {
-	bt, err := a.resolveBox(boxName)
+	bt, err := a.resolveExistingBox(boxName)
 	if err != nil {
 		return err
 	}
@@ -109,15 +110,45 @@ func (a *app) runSyncPush(ctx context.Context, boxName, srcOverride string) erro
 	}
 	if a.flags.JSON {
 		return a.printJSON(map[string]any{
-			"box":   bt.box.Identity.Box,
-			"host":  loc.host,
-			"src":   srcDir,
-			"files": stats.Files,
-			"bytes": stats.Bytes,
+			"box":     bt.box.Identity.Box,
+			"host":    loc.host,
+			"src":     srcDir,
+			"files":   stats.Files,
+			"bytes":   stats.Bytes,
+			"skipped": stats.Skipped,
 		})
 	}
 	fmt.Fprintf(a.io.Out, "Pushed %d file(s) (%d bytes) from %s to %s:%s\n", stats.Files, stats.Bytes, srcDir, bt.box.Identity.Box, bt.box.Workdir)
 	return nil
+}
+
+// pushSkipFiles lists workstation files that tar sync never sends into a box, even when
+// they sit inside srcDir: the kardus.local.yml override and the resolved env_file. Secrets
+// reach a box only through /run/kardus/env on tmpfs (docs/02 section 6), never /workspace.
+func pushSkipFiles(bt *boxTarget, srcDir string) []string {
+	skip := []string{filepath.Join(srcDir, "kardus.local.yml")}
+	if bt.lc.LocalPath != "" {
+		skip = append(skip, bt.lc.LocalPath)
+	}
+	if p := envFilePath(bt); p != "" {
+		skip = append(skip, p)
+	}
+	return skip
+}
+
+// envFilePath resolves the box env_file the same way collectEnv loads it.
+func envFilePath(bt *boxTarget) string {
+	if bt.box.EnvFile == "" {
+		return ""
+	}
+	if filepath.IsAbs(bt.box.EnvFile) {
+		return bt.box.EnvFile
+	}
+	base := bt.lc.ProjectDir
+	if bt.box.Identity.Scope == spec.ScopeGlobal || base == "" {
+		base = filepath.Dir(bt.lc.GlobalPath)
+	}
+	return filepath.Join(base, bt.box.EnvFile)
 }
 
 // tarPush streams srcDir into the running box via agent exec (LoadSecrets: false).
@@ -149,7 +180,7 @@ func (a *app) tarPush(ctx context.Context, bt *boxTarget, target, srcDir string)
 	}
 	archCh := make(chan archiveResult, 1)
 	go func() {
-		stats, archErr := tarstream.Archive(srcDir, bt.box.Sync.Exclude, pw)
+		stats, archErr := tarstream.Archive(srcDir, bt.box.Sync.Exclude, pushSkipFiles(bt, srcDir), pw)
 		_ = pw.CloseWithError(archErr)
 		archCh <- archiveResult{stats: stats, err: archErr}
 	}()
@@ -195,7 +226,7 @@ func (a *app) runSyncPull(ctx context.Context, boxName, remotePath, destOverride
 	if err != nil {
 		return err
 	}
-	bt, err := a.resolveBox(boxName)
+	bt, err := a.resolveExistingBox(boxName)
 	if err != nil {
 		return err
 	}
@@ -261,6 +292,9 @@ func (a *app) runSyncPull(ctx context.Context, boxName, remotePath, destOverride
 	for _, skipped := range stats.SkippedSymlinks {
 		a.warnf("skipped escaping symlink %q during sync pull", skipped)
 	}
+	for _, skipped := range stats.SkippedPaths {
+		a.warnf("skipped protected workstation path %q during sync pull", skipped)
+	}
 	if a.flags.JSON {
 		return a.printJSON(map[string]any{
 			"box":              bt.box.Identity.Box,
@@ -272,6 +306,7 @@ func (a *app) runSyncPull(ctx context.Context, boxName, remotePath, destOverride
 			"symlinks":         stats.Symlinks,
 			"bytes":            stats.Bytes,
 			"skipped_symlinks": stats.SkippedSymlinks,
+			"skipped_paths":    stats.SkippedPaths,
 		})
 	}
 	fmt.Fprintf(a.io.Out, "Pulled %d file(s) (%d bytes) from %s:%s into %s\n", stats.Files, stats.Bytes, bt.box.Identity.Box, sub, destDir)

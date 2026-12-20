@@ -179,9 +179,10 @@ type BoxRemoveParams struct {
 
 // BoxStateUpdateParams updates mutable host state (docs/04-cli-and-host-protocol.md section 5.3).
 type BoxStateUpdateParams struct {
-	ID           string  `json:"id"`
-	OnCreateDone *bool   `json:"on_create_done,omitempty"`
-	IdleTimeout  *string `json:"idle_timeout,omitempty"`
+	ID              string  `json:"id"`
+	OnCreateDone    *bool   `json:"on_create_done,omitempty"`
+	InitialSyncDone *bool   `json:"initial_sync_done,omitempty"`
+	IdleTimeout     *string `json:"idle_timeout,omitempty"`
 }
 
 // StatusResult reports the status of a box after a lifecycle call.
@@ -220,18 +221,22 @@ type BoxRecord struct {
 
 // BoxState is the mutable host state file ~/.local/state/kardus/boxes/<id>.json.
 type BoxState struct {
-	IdleTimeout  string          `json:"idle_timeout"`
-	OnCreateDone bool            `json:"on_create_done"`
-	LastActivity string          `json:"last_activity,omitempty"`
-	UpdatedAt    string          `json:"updated_at,omitempty"`
-	Spec         json.RawMessage `json:"spec,omitempty"`
-	CreateParams json.RawMessage `json:"create_params,omitempty"`
+	IdleTimeout     string          `json:"idle_timeout"`
+	InitialSyncDone bool            `json:"initial_sync_done,omitempty"`
+	OnCreateDone    bool            `json:"on_create_done"`
+	LastActivity    string          `json:"last_activity,omitempty"`
+	UpdatedAt       string          `json:"updated_at,omitempty"`
+	Spec            json.RawMessage `json:"spec,omitempty"`
+	CreateParams    json.RawMessage `json:"create_params,omitempty"`
 }
 
 // BoxSnapshotParams is the Layer 2 box.snapshot request.
 type BoxSnapshotParams struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Force replaces an existing snapshot of the same name. It is omitted when false, so
+	// older host agents with strict decoding still accept plain requests.
+	Force bool `json:"force,omitempty"`
 }
 
 // SnapshotRecord describes one saved snapshot of a box (zero secrets).

@@ -167,6 +167,18 @@ func TestIdleReaperRequiresAllThreeConditionsAndOptIn(t *testing.T) {
 		t.Fatalf("reaped with active workload after 40m: %v", got)
 	}
 
+	// Real "podman top <id> comm" output of an idle box without tmux is idle too, and no
+	// tmux probe runs for it.
+	if !reaper.isBoxIdle(ctx, neverID) {
+		t.Fatal("box with only catatonit and sleep is not idle")
+	}
+	drv.Boxes[reapID].Processes = []string{"podman-init", "sleep"}
+	drv.Boxes[reapID].TmuxClients = 1 // would block reaping if the probe ran
+	if !reaper.isBoxIdle(ctx, reapID) {
+		t.Fatal("box with podman-init and sleep is not idle")
+	}
+	drv.Boxes[reapID].TmuxClients = 0
+
 	// All 3 conditions hold: starts idle timer at now.
 	drv.Boxes[reapID].Processes = []string{"catatonit", "sleep", "tmux: server", "-bash"}
 	if got, _ := reaper.Sweep(ctx); len(got) != 0 {

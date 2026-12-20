@@ -1,11 +1,14 @@
 package runtime
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -32,8 +35,10 @@ func snapshotDir(snapRoot, boxID, snapName string) string {
 }
 
 // Snapshot saves the box rootfs (via "podman commit" — zero secrets since /run/kardus is
-// tmpfs) and exports the /workspace volume to snapRoot/<id>/<snap>/workspace.tar.
-func (p *Podman) Snapshot(ctx context.Context, id, snapName, snapRoot string) (protocol.SnapshotRecord, error) {
+// tmpfs) and exports the /workspace volume to snapRoot/<id>/<snap>/workspace.tar. It refuses
+// to replace an existing snapshot unless force is set, and refuses a workspace that
+// "podman volume import" could not restore later.
+func (p *Podman) Snapshot(ctx context.Context, id, snapName, snapRoot string, force bool) (protocol.SnapshotRecord, error) {
 	if err := protocol.ValidateBoxID(id); err != nil {
 		return protocol.SnapshotRecord{}, err
 	}
@@ -47,7 +52,36 @@ func (p *Podman) Snapshot(ctx context.Context, id, snapName, snapRoot string) (p
 	}
 
 	imgRef := snapshotImageRef(id, snapName)
+	var oldImage string
+	if ok, err := p.exists(ctx, "image", imgRef); err != nil {
+		return protocol.SnapshotRecord{}, err
+	} else if ok && !force {
+		return protocol.SnapshotRecord{}, spec.UsageError(fmt.Sprintf("snapshot %q already exists for box %s; pass --force to replace it", snapName, id), nil)
+	} else if ok {
+		if _, oldImage, err = p.resolveImage(ctx, imgRef); err != nil {
+			return protocol.SnapshotRecord{}, err
+		}
+	}
 	createdAt := p.now().UTC().Format(time.RFC3339)
+
+	// Export and check /workspace before the commit, so a failed check keeps any older
+	// snapshot of the same name intact.
+	dir := snapshotDir(snapRoot, id, snapName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return protocol.SnapshotRecord{}, fmt.Errorf("create snapshot directory: %w", err)
+	}
+	volTar := filepath.Join(dir, "workspace.tar")
+	newTar := volTar + ".new"
+	if _, err := p.run(ctx, "volume", "export", volumeFor(id), "--output", newTar); err != nil {
+		_ = os.Remove(newTar)
+		return protocol.SnapshotRecord{}, spec.PrerequisiteError(fmt.Sprintf("export /workspace volume for snapshot %s", snapName), err)
+	}
+	_ = os.Chmod(newTar, 0o600)
+	if err := checkRestorable(newTar); err != nil {
+		_ = os.Remove(newTar)
+		_ = os.Remove(dir) // succeeds only when empty, so an older snapshot is kept
+		return protocol.SnapshotRecord{}, err
+	}
 
 	commitArgs := []string{
 		"commit",
@@ -59,18 +93,17 @@ func (p *Podman) Snapshot(ctx context.Context, id, snapName, snapRoot string) (p
 		imgRef,
 	}
 	if _, err := p.run(ctx, commitArgs...); err != nil {
+		_ = os.Remove(newTar)
 		return protocol.SnapshotRecord{}, spec.PrerequisiteError(fmt.Sprintf("commit snapshot %s of %s", snapName, id), err)
 	}
-
-	dir := snapshotDir(snapRoot, id, snapName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return protocol.SnapshotRecord{}, fmt.Errorf("create snapshot directory: %w", err)
+	if err := os.Rename(newTar, volTar); err != nil {
+		return protocol.SnapshotRecord{}, fmt.Errorf("save snapshot workspace archive: %w", err)
 	}
-	volTar := filepath.Join(dir, "workspace.tar")
-	if _, err := p.run(ctx, "volume", "export", volumeFor(id), "--output", volTar); err != nil {
-		return protocol.SnapshotRecord{}, spec.PrerequisiteError(fmt.Sprintf("export /workspace volume for snapshot %s", snapName), err)
+	if oldImage != "" {
+		// The commit moved the tag, so the replaced image is now dangling. podman refuses
+		// to remove it while a container (a rolled-back box or a clone) still uses it.
+		_, _ = p.run(ctx, "rmi", oldImage)
 	}
-	_ = os.Chmod(volTar, 0o600)
 
 	rec := protocol.SnapshotRecord{
 		SnapshotID: imgRef,
@@ -143,9 +176,17 @@ func (p *Podman) Rollback(ctx context.Context, id, snapName, snapRoot string, cr
 	} else if !ok {
 		return protocol.StatusResult{}, spec.UsageError(fmt.Sprintf("snapshot %q not found for box %s", snapName, id), nil)
 	}
+	_, imgDigest, err := p.resolveImage(ctx, imgRef)
+	if err != nil {
+		return protocol.StatusResult{}, err
+	}
 	volTar := filepath.Join(snapshotDir(snapRoot, id, snapName), "workspace.tar")
 	if _, err := os.Stat(volTar); err != nil {
 		return protocol.StatusResult{}, spec.UsageError(fmt.Sprintf("snapshot %q workspace archive is missing", snapName), err)
+	}
+	// Snapshots saved before this check existed can still hold links that import rejects.
+	if err := checkRestorable(volTar); err != nil {
+		return protocol.StatusResult{}, err
 	}
 
 	info, err := p.info(ctx)
@@ -165,24 +206,9 @@ func (p *Podman) Rollback(ctx context.Context, id, snapName, snapRoot string, cr
 		return protocol.StatusResult{}, err
 	}
 
-	// Stop and remove only the main container; recreate the /workspace volume cleanly.
-	_, _ = p.run(ctx, "stop", "--ignore", "--time", "10", id)
-	if _, err := p.run(ctx, "rm", "--force", "--ignore", "--time", "10", id); err != nil {
-		return protocol.StatusResult{}, spec.PrerequisiteError("remove container before rollback", err)
-	}
-
 	labels := identityLabels(createReq, p.now())
-	labels[spec.LabelImageDigest] = imgRef
+	labels[spec.LabelImageDigest] = imgDigest
 	volName, netName := volumeFor(id), networkFor(id)
-	if _, err := p.run(ctx, "volume", "rm", "--force", volName); err != nil {
-		return protocol.StatusResult{}, spec.PrerequisiteError("reset /workspace volume before rollback", err)
-	}
-	if _, err := p.run(ctx, append(append([]string{"volume", "create"}, labelArgs(labels)...), volName)...); err != nil {
-		return protocol.StatusResult{}, spec.PrerequisiteError("recreate /workspace volume during rollback", err)
-	}
-	if _, err := p.run(ctx, "volume", "import", volName, volTar); err != nil {
-		return protocol.StatusResult{}, spec.PrerequisiteError("restore /workspace volume from snapshot", err)
-	}
 
 	svcNames := make([]string, 0, len(createReq.Services))
 	for n := range createReq.Services {
@@ -204,10 +230,73 @@ func (p *Podman) Rollback(ctx context.Context, id, snapName, snapRoot string, cr
 	if err != nil {
 		return protocol.StatusResult{}, err
 	}
+
+	// Stop and remove only the main container; recreate the /workspace volume cleanly.
+	_, _ = p.run(ctx, "stop", "--ignore", "--time", "10", id)
+	if _, err := p.run(ctx, "rm", "--force", "--ignore", "--time", "10", id); err != nil {
+		return protocol.StatusResult{}, spec.PrerequisiteError("remove container before rollback", err)
+	}
+	restoreErr := p.restoreVolume(ctx, volName, volTar, labels)
+	// Recreate the container even after a failed restore, so the box stays visible and
+	// kardus snap rollback or kardus rm can act on it again.
 	if _, err := p.run(ctx, args...); err != nil {
-		return protocol.StatusResult{}, spec.PrerequisiteError("recreate box container from snapshot", err)
+		return protocol.StatusResult{}, spec.PrerequisiteError("recreate box container from snapshot", errors.Join(restoreErr, err))
+	}
+	if restoreErr != nil {
+		return protocol.StatusResult{}, restoreErr
 	}
 	return p.Start(ctx, id, createReq.Network)
+}
+
+func (p *Podman) restoreVolume(ctx context.Context, volName, volTar string, labels map[string]string) error {
+	const hint = "; the box was recreated with an incomplete /workspace, fix the cause and run kardus snap rollback again"
+	if _, err := p.run(ctx, "volume", "rm", "--force", volName); err != nil {
+		return spec.PrerequisiteError("reset /workspace volume before rollback", err)
+	}
+	if _, err := p.run(ctx, append(append([]string{"volume", "create"}, labelArgs(labels)...), volName)...); err != nil {
+		return spec.PrerequisiteError("recreate /workspace volume during rollback"+hint, err)
+	}
+	if _, err := p.run(ctx, "volume", "import", volName, volTar); err != nil {
+		return spec.PrerequisiteError("restore /workspace volume from snapshot"+hint, err)
+	}
+	return nil
+}
+
+// checkRestorable applies the link rules of "podman volume import" (containers/storage
+// pkg/archive) to a /workspace archive: a symlink target is joined to the link's own
+// directory and a hard link target to the root, and both must stay inside the root.
+// Import would fail halfway on such an entry, after rollback already removed the box.
+func checkRestorable(tarPath string) error {
+	f, err := os.Open(tarPath)
+	if err != nil {
+		return fmt.Errorf("open snapshot workspace archive: %w", err)
+	}
+	defer f.Close()
+	const root = "/workspace"
+	inside := func(p string) bool { return p == root || strings.HasPrefix(p, root+"/") }
+	tr := tar.NewReader(f)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read snapshot workspace archive: %w", err)
+		}
+		name := path.Join(root, hdr.Name)
+		var target string
+		switch hdr.Typeflag {
+		case tar.TypeSymlink:
+			target = path.Join(path.Dir(name), hdr.Linkname)
+		case tar.TypeLink:
+			target = path.Join(root, hdr.Linkname)
+		default:
+			continue
+		}
+		if !inside(name) || !inside(target) {
+			return spec.UsageError(fmt.Sprintf("/workspace link %q -> %q points outside /workspace and podman cannot restore it; remove or fix the link and retry", strings.TrimPrefix(hdr.Name, "./"), hdr.Linkname), nil)
+		}
+	}
 }
 
 // Clone creates a new box targetBox from sourceID (or one of its saved snapshots) with
@@ -286,7 +375,9 @@ func (p *Podman) Clone(ctx context.Context, sourceID, snapName, targetBox, snapR
 
 // ListProcesses returns the command names running inside container id via "podman top".
 func (p *Podman) ListProcesses(ctx context.Context, id string) ([]string, error) {
-	out, err := p.run(ctx, "top", id, "-eo", "comm")
+	// "comm" is a podman descriptor: podman reads /proc itself instead of running ps in
+	// the box, so the listing works without procps and does not include ps itself.
+	out, err := p.run(ctx, "top", id, "comm")
 	if err != nil {
 		return nil, err
 	}

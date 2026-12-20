@@ -46,6 +46,8 @@ type explainTrust struct {
 	NetworkAllow         []string `json:"network_allow"`
 	UnapprovedEnvNames   []string `json:"unapproved_env_names"`
 	UnapprovedAllowRules []string `json:"unapproved_network_allow"`
+	LocalManifest        string   `json:"local_manifest,omitempty"`
+	UnapprovedLocal      bool     `json:"unapproved_local_manifest"`
 }
 
 func newConfigExplainCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
@@ -76,8 +78,9 @@ func newConfigExplainCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 				Files:    map[string]string{"global": loaded.GlobalPath},
 				Fields:   box.Explain(),
 				Trust: explainTrust{
-					EnvNames:     box.Trust.EnvNames,
-					NetworkAllow: box.Trust.NetworkAllow,
+					EnvNames:      box.Trust.EnvNames,
+					NetworkAllow:  box.Trust.NetworkAllow,
+					LocalManifest: box.Trust.LocalPath,
 				},
 				Warnings: config.Layer1Warnings(box, loaded.Global),
 			}
@@ -90,7 +93,7 @@ func newConfigExplainCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 			if loaded.LocalPath != "" {
 				out.Files["local"] = loaded.LocalPath
 			}
-			if len(box.Trust.EnvNames) > 0 || len(box.Trust.NetworkAllow) > 0 {
+			if len(box.Trust.EnvNames) > 0 || len(box.Trust.NetworkAllow) > 0 || box.Trust.LocalSHA256 != "" {
 				paths, err := xdg.Default()
 				if err != nil {
 					return err
@@ -100,6 +103,7 @@ func newConfigExplainCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 					return err
 				}
 				out.Trust.UnapprovedEnvNames, out.Trust.UnapprovedAllowRules = store.Check(box.Trust)
+				out.Trust.UnapprovedLocal = store.LocalPending(box.Trust)
 			}
 
 			if flags.JSON {
@@ -147,6 +151,9 @@ func printExplain(ioStreams IO, out explainOutput) error {
 	}
 	if len(out.Trust.UnapprovedAllowRules) > 0 {
 		pending = append(pending, "network.allow "+strings.Join(out.Trust.UnapprovedAllowRules, ", "))
+	}
+	if out.Trust.UnapprovedLocal {
+		pending = append(pending, "the local manifest "+out.Trust.LocalManifest)
 	}
 	if len(pending) > 0 {
 		fmt.Fprintf(w, "\ntrust: kardus up will ask to approve %s\n", strings.Join(pending, "; "))

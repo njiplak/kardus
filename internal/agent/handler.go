@@ -181,7 +181,13 @@ func (h *Handler) Handle(ctx context.Context, method string, raw json.RawMessage
 			return nil, err
 		}
 		if _, err := h.mutable(ctx, p.ID); err != nil {
-			return nil, err
+			// A crash or a failed rollback can leave the network, volume, and state file of a
+			// box without its container. The state file proves the box existed, so remove
+			// those leftovers instead of refusing.
+			st, serr := h.State.Load(p.ID)
+			if serr != nil || st == nil || spec.ExitCode(err) != spec.ExitUsageConfig {
+				return nil, err
+			}
 		}
 		if err := h.Driver.Remove(ctx, p.ID, p.RemoveVolume); err != nil {
 			return nil, err
@@ -241,6 +247,9 @@ func (h *Handler) Handle(ctx context.Context, method string, raw json.RawMessage
 		if p.OnCreateDone != nil {
 			st.OnCreateDone = *p.OnCreateDone
 		}
+		if p.InitialSyncDone != nil {
+			st.InitialSyncDone = *p.InitialSyncDone
+		}
 		if p.IdleTimeout != nil {
 			st.IdleTimeout = *p.IdleTimeout
 		}
@@ -261,7 +270,7 @@ func (h *Handler) Handle(ctx context.Context, method string, raw json.RawMessage
 		if err := spec.ValidateName("snapshot", p.Name); err != nil {
 			return nil, err
 		}
-		return h.Driver.Snapshot(ctx, p.ID, p.Name, h.State.SnapshotsDir())
+		return h.Driver.Snapshot(ctx, p.ID, p.Name, h.State.SnapshotsDir(), p.Force)
 
 	case protocol.MethodBoxSnapshotList:
 		var p protocol.BoxIDParams

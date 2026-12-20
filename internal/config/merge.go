@@ -58,11 +58,18 @@ type ResolvedSync struct {
 	Exclude      []string
 }
 
-// TrustRequirements lists bare env names and network.allow domains requested by ./kardus.yml.
+// TrustRequirements lists bare env names and network.allow domains requested by ./kardus.yml,
+// and the ./kardus.local.yml content when that file sets any field of the box.
 type TrustRequirements struct {
 	RepoPath     string
 	EnvNames     []string
 	NetworkAllow []string
+
+	// The local manifest can set fields that ./kardus.yml cannot (env_file, host, looser
+	// network rules), and a repository can ship one, so its content needs approval too.
+	LocalPath   string
+	LocalSHA256 string
+	LocalFields []string // "field=value" lines set by the local manifest, env values masked
 }
 
 // Origin records which configuration layer last set one resolved field.
@@ -636,7 +643,9 @@ func registryAllowed(domain string, allowed []string) bool {
 func Layer1Warnings(box *ResolvedBox, global *GlobalManifest) []string {
 	var warns []string
 	if box.IdleTimeout > 0 {
-		warns = append(warns, fmt.Sprintf("idle_timeout=%s requires the Layer 2 host daemon and is ignored in Layer 1", box.IdleTimeout))
+		// The CLI cannot tell from the manifest whether the host runs the daemon, so state
+		// the condition instead of claiming the setting is ignored.
+		warns = append(warns, fmt.Sprintf("idle_timeout=%s takes effect only when the Layer 2 host daemon runs (kardus host daemon install <host>)", box.IdleTimeout))
 	}
 	if global != nil && global.Defaults.Host != nil && *global.Defaults.Host == "auto" {
 		warns = append(warns, `defaults.host="auto" requires the Layer 2 host daemon; specify a host or configure placement`)

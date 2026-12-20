@@ -394,37 +394,40 @@ type hostCheckResult struct {
 // evaluateHost turns host.info into pass/warn/fail checks (docs/02 section 8).
 func evaluateHost(info protocol.HostInfo) []Check {
 	var out []Check
-	add := func(name string, ok bool, failStatus, detail string) {
-		st := "pass"
-		if !ok {
-			st = failStatus
+	add := func(name string, ok bool, failStatus, passDetail, failDetail string) {
+		if ok {
+			out = append(out, Check{Name: name, Status: "pass", Detail: passDetail})
+		} else {
+			out = append(out, Check{Name: name, Status: failStatus, Detail: failDetail})
 		}
-		out = append(out, Check{Name: name, Status: st, Detail: detail})
 	}
 	v, ok := hostfacts.ParseVersion(info.PodmanVersion)
-	add("podman", ok && hostfacts.AtLeast(v, hostfacts.MinPodman), "fail", fmt.Sprintf("Podman %s (need >= 4.9)", dash(info.PodmanVersion)))
-	add("rootless", info.Rootless, "fail", "Podman must run rootless")
-	add("cgroups-v2", info.CgroupVersion == 2, "fail", "need cgroup v2: add systemd.unified_cgroup_hierarchy=1 to the kernel command line and reboot")
+	podmanDetail := fmt.Sprintf("Podman %s (need >= 4.9)", dash(info.PodmanVersion))
+	add("podman", ok && hostfacts.AtLeast(v, hostfacts.MinPodman), "fail", podmanDetail, podmanDetail)
+	add("rootless", info.Rootless, "fail", "rootless mode active", "Podman must run rootless")
+	add("cgroups-v2", info.CgroupVersion == 2, "fail", "cgroup v2 active", "need cgroup v2: add systemd.unified_cgroup_hierarchy=1 to the kernel command line and reboot")
 	var missing []string
 	for _, c := range []string{"cpu", "memory", "pids"} {
 		if !slices.Contains(info.CgroupControllers, c) {
 			missing = append(missing, c)
 		}
 	}
-	add("cgroup-controllers", len(missing) == 0, "fail", "delegated: "+strings.Join(info.CgroupControllers, " ")+
-		missingHint(missing, "; delegate cpu cpuset io memory pids in /etc/systemd/system/user@.service.d/delegate.conf"))
-	add("subuid", info.SubUIDCount >= hostfacts.MinSubIDs && info.SubGIDCount >= hostfacts.MinSubIDs, "fail",
-		fmt.Sprintf("subuid %d, subgid %d (need >= %d)", info.SubUIDCount, info.SubGIDCount, hostfacts.MinSubIDs))
-	add("subuid-overlap", !info.SubIDOverlap, "fail", "subordinate ID ranges must not overlap other users")
+	cgPass := "delegated: " + strings.Join(info.CgroupControllers, " ")
+	cgFail := cgPass + missingHint(missing, "; delegate cpu cpuset io memory pids in /etc/systemd/system/user@.service.d/delegate.conf")
+	add("cgroup-controllers", len(missing) == 0, "fail", cgPass, cgFail)
+	subDetail := fmt.Sprintf("subuid %d, subgid %d (need >= %d)", info.SubUIDCount, info.SubGIDCount, hostfacts.MinSubIDs)
+	add("subuid", info.SubUIDCount >= hostfacts.MinSubIDs && info.SubGIDCount >= hostfacts.MinSubIDs, "fail", subDetail, subDetail)
+	add("subuid-overlap", !info.SubIDOverlap, "fail", "no overlapping subordinate ID ranges", "subordinate ID ranges must not overlap other users")
 	if info.Systemd {
-		add("linger", info.Linger, "fail", "run: sudo loginctl enable-linger "+info.User)
+		add("linger", info.Linger, "fail", "enabled for "+info.User, "run: sudo loginctl enable-linger "+info.User)
 	}
-	add("inotify", info.InotifyMaxUserWatches >= 524288, "warn", fmt.Sprintf("max_user_watches %d, max_user_instances %d", info.InotifyMaxUserWatches, info.InotifyMaxUserInstances))
+	inotifyDetail := fmt.Sprintf("max_user_watches %d, max_user_instances %d", info.InotifyMaxUserWatches, info.InotifyMaxUserInstances)
+	add("inotify", info.InotifyMaxUserWatches >= 524288, "warn", inotifyDetail, inotifyDetail)
 	out = append(out, Check{Name: "selinux", Status: "pass", Detail: info.SELinux})
 	if len(info.CDIGPUs) > 0 {
 		out = append(out, Check{Name: "cdi-gpus", Status: "pass", Detail: strings.Join(info.CDIGPUs, ", ")})
 	}
-	add("firewall", len(info.MissingFirewall) == 0, "fail", "running boxes without namespace firewall rules: "+dash(strings.Join(info.MissingFirewall, ", ")))
+	add("firewall", len(info.MissingFirewall) == 0, "fail", "all running boxes have namespace firewall rules", "running boxes without namespace firewall rules: "+dash(strings.Join(info.MissingFirewall, ", ")))
 	for _, w := range info.Warnings {
 		out = append(out, Check{Name: "warning", Status: "warn", Detail: w})
 	}

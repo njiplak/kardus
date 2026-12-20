@@ -41,6 +41,10 @@ func TestSyncPushAndPullRoundTripWithNoisyBashrc(t *testing.T) {
 			return 0
 		}
 		if len(o.Command) > 1 && o.Command[0] == "tar" && o.Command[1] == "-cf" {
+			// The pull path must carry a "./" prefix so tar never reads it as an option.
+			if o.Command[len(o.Command)-1] != "./out" {
+				return 2
+			}
 			tw := tar.NewWriter(o.Stdout)
 			_ = tw.WriteHeader(&tar.Header{Name: "out/result.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 7})
 			_, _ = tw.Write([]byte("pulled!"))
@@ -119,6 +123,7 @@ func TestHostCheckPruneAndHostRmPurge(t *testing.T) {
 
 func TestDoctorChecksLocalAndHosts(t *testing.T) {
 	e := newSliceEnv(t)
+	t.Chdir(e.dir)
 	e.addHost()
 	origLook := lookPath
 	lookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }

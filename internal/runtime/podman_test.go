@@ -1,11 +1,15 @@
 package runtime
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"math"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +26,8 @@ type recordingRunner struct {
 	containers  map[string]string // name -> status
 	controllers []string
 	firewallErr error
+	images      map[string]bool // answers "image exists" when set
+	exportTar   []byte          // written by "volume export"; an empty archive when nil
 }
 
 func newRunner() *recordingRunner {
@@ -49,6 +55,17 @@ func (r *recordingRunner) Run(ctx context.Context, stdin io.Reader, args ...stri
 		return nil, notFound
 	case (args[0] == "network" || args[0] == "volume") && args[1] == "exists":
 		return nil, notFound
+	case args[0] == "image" && args[1] == "exists" && r.images != nil:
+		if r.images[args[2]] {
+			return nil, nil
+		}
+		return nil, notFound
+	case args[0] == "volume" && args[1] == "export":
+		data := r.exportTar
+		if data == nil {
+			data = tarOf(nil)
+		}
+		return nil, os.WriteFile(args[len(args)-1], data, 0o600)
 	case args[0] == "image" && args[1] == "inspect":
 		return []byte("sha256:" + strings.Repeat("ab", 32) + "\n"), nil
 	case args[0] == "create":
@@ -79,6 +96,17 @@ func (r *recordingRunner) Run(ctx context.Context, stdin io.Reader, args ...stri
 		return nil, nil
 	}
 	return nil, nil
+}
+
+// tarOf builds a tar archive from headers; regular files get no content.
+func tarOf(hdrs []*tar.Header) []byte {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, h := range hdrs {
+		_ = tw.WriteHeader(h)
+	}
+	_ = tw.Close()
+	return buf.Bytes()
 }
 
 func (r *recordingRunner) find(prefix ...string) [][]string {
@@ -427,8 +455,9 @@ func TestBuildFirewallSpec(t *testing.T) {
 }
 
 func TestParseEnvFileSkipsMalformedLines(t *testing.T) {
-	got := ParseEnvFile([]byte("A=1\nnot a pair\n1BAD=x\nB=two=parts\n"))
-	want := []EnvVar{{Key: "A", Value: "1"}, {Key: "B", Value: "two=parts"}}
+	long := strings.Repeat("x", 2<<20)
+	got := ParseEnvFile([]byte("A=1\nnot a pair\n1BAD=x\nB=two=parts\nCR=v\r\nLONG=" + long + "\nAFTER=kept\n"))
+	want := []EnvVar{{Key: "A", Value: "1"}, {Key: "B", Value: "two=parts"}, {Key: "CR", Value: "v\r"}, {Key: "LONG", Value: long}, {Key: "AFTER", Value: "kept"}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ParseEnvFile = %+v", got)
 	}
@@ -443,6 +472,7 @@ func TestExecNeverForwardsHostReservedEnv(t *testing.T) {
 		{Key: "https_proxy", Value: "http://evil:3128"},
 		{Key: "SSH_AUTH_SOCK", Value: "/tmp/agent"},
 		{Key: "GOFLAGS", Value: "-mod=mod"},
+		{Key: "_CONTAINERS_USERNS_CONFIGURED", Value: "1"},
 	}
 	safe, skipped := SplitHostSafeEnv(env, []string{"PATH=/usr/bin", "SSH_AUTH_SOCK=/run/user/1000/agent"})
 	var safeKeys []string
@@ -452,7 +482,7 @@ func TestExecNeverForwardsHostReservedEnv(t *testing.T) {
 	if !slices.Equal(safeKeys, []string{"API_TOKEN", "GOFLAGS"}) {
 		t.Fatalf("safe keys = %v, want [API_TOKEN GOFLAGS]", safeKeys)
 	}
-	if !slices.Equal(skipped, []string{"LD_PRELOAD", "CONTAINERS_CONF", "GODEBUG", "https_proxy", "SSH_AUTH_SOCK"}) {
+	if !slices.Equal(skipped, []string{"LD_PRELOAD", "CONTAINERS_CONF", "GODEBUG", "https_proxy", "SSH_AUTH_SOCK", "_CONTAINERS_USERNS_CONFIGURED"}) {
 		t.Fatalf("skipped = %v", skipped)
 	}
 }
@@ -473,5 +503,42 @@ func TestMetadataAndSharedRangesAreBlocked(t *testing.T) {
 	}
 	if !slices.Contains(fs.Drop, "100.64.0.0/10") {
 		t.Errorf("block_private does not drop the RFC 6598 shared range used by Tailscale")
+	}
+}
+
+// podman exec leaves the exec'd process running when its client dies, so a cancelled
+// StopOnCancel exec must stop the tagged box processes (bug_findings R2).
+func TestExecStopsTaggedProcessesOnlyWhenCancelled(t *testing.T) {
+	r := newRunner()
+	drv := newDriver(r)
+	var execArgs []string
+	drv.ExecCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		execArgs = args
+		return exec.CommandContext(ctx, "sleep", "5")
+	}
+	id := "kardus-0123456789ab"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := drv.Exec(ctx, id, ExecOptions{Command: []string{"npm", "run", "dev"}, StopOnCancel: true}); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if !slices.Contains(execArgs, ExecTokenEnv) {
+		t.Fatalf("podman exec args %v do not pass %s", execArgs, ExecTokenEnv)
+	}
+	stops := r.find("unshare", drv.SelfPath, "agent", "exec-stop", "--token")
+	if len(stops) != 1 || stops[0][len(stops[0])-1] == "" {
+		t.Fatalf("exec-stop calls = %v, want one with a token", r.calls)
+	}
+
+	r.calls = nil
+	drv.ExecCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "true")
+	}
+	if _, err := drv.Exec(context.Background(), id, ExecOptions{Command: []string{"true"}, StopOnCancel: true}); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if len(r.calls) != 0 {
+		t.Fatalf("a finished exec ran podman calls %v", r.calls)
 	}
 }

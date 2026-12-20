@@ -38,7 +38,7 @@ func TestHostDaemonInstallConfirmsIdleBoxesAndPicksHighestVersion(t *testing.T) 
 		t.Fatalf("daemon install did not pick highest version 0.9.0: %s", out)
 	}
 	unit := string(e.host.Files[e.host.Home+"/.config/systemd/user/kardus-agent.service"])
-	if !strings.Contains(unit, "/0.9.0/kardus agent daemon") || !strings.Contains(unit, "KillMode=process") {
+	if !strings.Contains(unit, "/0.9.0/kardus agent daemon") || !strings.Contains(unit, "KillMode=process") || !strings.Contains(unit, "Delegate=yes") {
 		t.Fatalf("unexpected systemd unit:\n%s", unit)
 	}
 	if !e.host.Daemon {
@@ -70,6 +70,19 @@ func TestSnapCreateListRollbackAndClone(t *testing.T) {
 	out = e.mustRun(e.projectArgs("clone", "dev", "try2", "--snapshot", "before-refactor", "--json")...)
 	if !strings.Contains(out, `"box": "try2"`) || len(e.host.Driver.Boxes) != 2 {
 		t.Fatalf("clone = %s (boxes=%d)", out, len(e.host.Driver.Boxes))
+	}
+
+	// Cloned boxes are not declared in kardus.yml, yet lifecycle commands must still find them.
+	out = e.mustRun(e.projectArgs("stop", "try2", "--json")...)
+	if !strings.Contains(out, `"box": "try2"`) || !strings.Contains(out, `"stopped"`) {
+		t.Fatalf("stop cloned box = %s", out)
+	}
+	out = e.mustRun(e.projectArgs("rm", "try2", "--volumes", "--json")...)
+	if !strings.Contains(out, `"box": "try2"`) || len(e.host.Driver.Boxes) != 1 {
+		t.Fatalf("rm cloned box = %s (boxes=%d)", out, len(e.host.Driver.Boxes))
+	}
+	if code, _, errOut := e.run(e.projectArgs("rm", "does-not-exist")...); code != spec.ExitUsageConfig || !strings.Contains(errOut, "unknown box") {
+		t.Fatalf("rm unknown box: code=%d err=%q", code, errOut)
 	}
 }
 

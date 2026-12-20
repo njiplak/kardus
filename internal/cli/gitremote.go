@@ -56,7 +56,7 @@ func (b *bannerStream) Wait() error           { return b.st.Wait() }
 func (b *bannerStream) Close() error          { return b.st.Close() }
 
 func (a *app) openGitStream(ctx context.Context, boxName, service string) (gitremote.Stream, error) {
-	bt, err := a.resolveBox(boxName)
+	bt, err := a.resolveExistingBox(boxName)
 	if err != nil {
 		return nil, err
 	}

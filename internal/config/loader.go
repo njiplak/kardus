@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"os"
@@ -38,6 +40,7 @@ type LoadedConfig struct {
 	ProjectDir  string
 	GitRoot     string
 	ProjectID   string
+	LocalSHA256 string // hex SHA-256 of the local manifest bytes, used as its trust key
 
 	Global  *GlobalManifest
 	Project *ProjectManifest
@@ -147,6 +150,9 @@ func (FileLoader) Load(opts LoadOptions) (*LoadedConfig, error) {
 		lc.Project = projManifest
 
 		if disc.LocalFile != "" {
+			if gitTracks(disc.LocalFile) {
+				return nil, spec.PolicyError(fmt.Sprintf("%s is tracked by git; kardus.local.yml must be a personal untracked file (run git rm --cached kardus.local.yml and add it to .gitignore)", disc.LocalFile), nil)
+			}
 			localData, err := os.ReadFile(disc.LocalFile)
 			if err != nil {
 				return nil, spec.UsageError(fmt.Sprintf("read local manifest %s", disc.LocalFile), err)
@@ -155,7 +161,9 @@ func (FileLoader) Load(opts LoadOptions) (*LoadedConfig, error) {
 			if err != nil {
 				return nil, err
 			}
+			sum := sha256.Sum256(localData)
 			lc.LocalPath = disc.LocalFile
+			lc.LocalSHA256 = hex.EncodeToString(sum[:])
 			lc.Local = localManifest
 		}
 	}
@@ -496,7 +504,7 @@ func (lc *LoadedConfig) finalizeBox(b *boxBuilder, scope, boxName string) (*Reso
 		return nil, err
 	}
 
-	return &ResolvedBox{
+	rb := &ResolvedBox{
 		Identity: spec.Identity{
 			Scope:     scope,
 			Owner:     owner,
@@ -543,7 +551,18 @@ func (lc *LoadedConfig) finalizeBox(b *boxBuilder, scope, boxName string) (*Reso
 		},
 		SpecHash: specHash,
 		Origins:  maps.Clone(b.origins),
-	}, nil
+	}
+	if lc.LocalSHA256 != "" {
+		for _, f := range rb.Explain() {
+			if f.Source == sourceLocal.String() {
+				rb.Trust.LocalFields = append(rb.Trust.LocalFields, f.Field+"="+f.Value)
+			}
+		}
+		if len(rb.Trust.LocalFields) > 0 {
+			rb.Trust.LocalPath, rb.Trust.LocalSHA256 = lc.LocalPath, lc.LocalSHA256
+		}
+	}
+	return rb, nil
 }
 
 func nonEmpty(s string) *string {

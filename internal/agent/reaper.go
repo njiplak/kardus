@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ type IdleReaper struct {
 
 var idleProcessNames = map[string]struct{}{
 	"catatonit":    {},
+	"podman-init":  {}, // the --init process of every Kardus box
 	"tini":         {},
 	"dumb-init":    {},
 	"init":         {},
@@ -140,17 +142,20 @@ func (r *IdleReaper) isBoxIdle(ctx context.Context, id string) bool {
 	if r.Sessions != nil && r.Sessions.ActiveCount(id) > 0 {
 		return false
 	}
-	// Condition 1: no tmux client attached (fail safe on error).
-	clients, err := r.Driver.TmuxClientCount(ctx, id)
-	if err != nil || clients > 0 {
-		return false
-	}
 	// Condition 3: only init, tmux, and idle shells running (fail safe on error).
 	procs, err := r.Driver.ListProcesses(ctx, id)
-	if err != nil || len(procs) == 0 {
+	if err != nil || len(procs) == 0 || !onlyIdleProcesses(procs) {
 		return false
 	}
-	return onlyIdleProcesses(procs)
+	// Condition 1: no tmux client attached (fail safe on error). Ask tmux only when a tmux
+	// process runs, so images without tmux do not log a failed exec every sweep.
+	if slices.ContainsFunc(procs, func(p string) bool { return strings.HasPrefix(strings.TrimSpace(p), "tmux") }) {
+		clients, err := r.Driver.TmuxClientCount(ctx, id)
+		if err != nil || clients > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func onlyIdleProcesses(procs []string) bool {

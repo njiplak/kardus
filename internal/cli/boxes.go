@@ -2,12 +2,12 @@ package cli
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -23,14 +23,16 @@ import (
 
 // boxTarget is a resolved box plus its placement rules.
 type boxTarget struct {
-	lc  *config.LoadedConfig
-	box *config.ResolvedBox
-	sel *scheduler.Selector
+	lc         *config.LoadedConfig
+	box        *config.ResolvedBox
+	sel        *scheduler.Selector
+	dynamic    bool  // true for boxes not declared in manifests (e.g. created via kardus clone)
+	unknownErr error // original unknown-box error to return if not found on any host
 }
 
 func (b *boxTarget) id() string { return b.box.Identity.ContainerName() }
 
-// resolveBox merges manifests for one box and prepares host selection.
+// resolveBox merges manifests for one declared box and prepares host selection.
 func (a *app) resolveBox(name string) (*boxTarget, error) {
 	lc, err := a.loadConfig()
 	if err != nil {
@@ -48,6 +50,52 @@ func (a *app) resolveBox(name string) (*boxTarget, error) {
 		sel.Prompt = a.chooseHost
 	}
 	return &boxTarget{lc: lc, box: box, sel: sel}, nil
+}
+
+// resolveExistingBox resolves a declared box from manifests, or falls back to a dynamic
+// box identity (such as a box created with kardus clone) so commands operating on
+// existing boxes work even when the cloned box is not listed in kardus.yml.
+func (a *app) resolveExistingBox(name string) (*boxTarget, error) {
+	lc, err := a.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	if lc.Global == nil || lc.Global.Owner == "" {
+		return nil, spec.UsageError("global owner is unset; run kardus init or kardus host add first", nil)
+	}
+	sel := &scheduler.Selector{Hosts: lc.Global.Hosts, Cache: scheduler.LoadCache(a.paths.PlacementCacheFile())}
+	if a.interactive() {
+		sel.Prompt = a.chooseHost
+	}
+	box, err := lc.ResolveBox(name, a.flags.GlobalOnly, config.CLIOverrides{Host: a.flags.Host})
+	if err == nil {
+		return &boxTarget{lc: lc, box: box, sel: sel}, nil
+	}
+	if name == "" || spec.ValidateName("box", name) != nil || len(lc.Global.Hosts) == 0 ||
+		spec.ExitCode(err) != spec.ExitUsageConfig ||
+		(!strings.HasPrefix(err.Error(), "unknown box ") && !strings.HasPrefix(err.Error(), "unknown global box ")) {
+		return nil, err
+	}
+
+	ident := spec.Identity{Scope: spec.ScopeGlobal, Owner: lc.Global.Owner, Box: name}
+	if !a.flags.GlobalOnly && lc.Project != nil {
+		ident.Scope = spec.ScopeProject
+		ident.Project = lc.Project.Project
+		ident.ProjectID = lc.ProjectID
+	}
+	dynBox := &config.ResolvedBox{
+		Identity: ident,
+		Host:     cmp.Or(a.flags.Host, os.Getenv("KARDUS_HOST")),
+		Runtime:  "podman",
+		Shell:    "/bin/bash",
+		Workdir:  "/workspace",
+		Sync: config.ResolvedSync{
+			Mode:         "manual",
+			BranchPrefix: "ai/",
+			Exclude:      []string{".git", "node_modules", ".venv", "dist"},
+		},
+	}
+	return &boxTarget{lc: lc, box: dynBox, sel: sel, dynamic: true, unknownErr: err}, nil
 }
 
 func (a *app) chooseHost(box string, candidates []string) (string, error) {
@@ -110,21 +158,53 @@ func (a *app) findExisting(ctx context.Context, bt *boxTarget, p *pool) (*locate
 
 // requireExisting is findExisting for commands that need a created box.
 func (a *app) requireExisting(ctx context.Context, bt *boxTarget, p *pool) (*located, error) {
-	loc, err := a.findExisting(ctx, bt, p)
+	loc, err := a.findDeclaredOrDynamic(ctx, bt, p)
 	if err != nil {
+		// A mistyped name probes every host. An unreachable host must not turn a usage
+		// error (exit 2) into a transport error (exit 4).
+		if bt.dynamic && bt.unknownErr != nil && spec.ExitCode(err) == spec.ExitTransport {
+			return nil, spec.UsageError(fmt.Sprintf("%v (not every host answered: %v)", bt.unknownErr, err), nil)
+		}
 		return nil, err
 	}
 	if loc == nil {
+		if bt.dynamic && bt.unknownErr != nil {
+			return nil, bt.unknownErr
+		}
 		return nil, spec.UsageError(fmt.Sprintf("box %q does not exist yet; run kardus up %s", bt.box.Identity.Box, bt.box.Identity.Box), nil)
+	}
+	if bt.dynamic && loc.rec.State != nil && len(loc.rec.State.CreateParams) > 0 {
+		// Use the workdir and shell the box was created with (for a clone, its source's).
+		var cp protocol.BoxCreateParams
+		if json.Unmarshal(loc.rec.State.CreateParams, &cp) == nil {
+			bt.box.Workdir = cmp.Or(cp.Workdir, bt.box.Workdir)
+			bt.box.Shell = cmp.Or(cp.Shell, bt.box.Shell)
+		}
 	}
 	return loc, nil
 }
 
-// ensureTrust checks project env names and network.allow domains against trust.json.
+// findDeclaredOrDynamic is findExisting, plus the global scope for a dynamic project name.
+func (a *app) findDeclaredOrDynamic(ctx context.Context, bt *boxTarget, p *pool) (*located, error) {
+	loc, err := a.findExisting(ctx, bt, p)
+	if err != nil || loc != nil || !bt.dynamic || bt.box.Identity.Scope != spec.ScopeProject || a.flags.GlobalOnly {
+		return loc, err
+	}
+	orig := bt.box.Identity
+	bt.box.Identity = spec.Identity{Scope: spec.ScopeGlobal, Owner: orig.Owner, Box: orig.Box}
+	loc, err = a.findExisting(ctx, bt, p)
+	if err != nil || loc == nil {
+		bt.box.Identity = orig
+	}
+	return loc, err
+}
+
+// ensureTrust checks project env names, network.allow domains, and the local manifest
+// content against trust.json.
 // Scripted modes fail with exit code 3. Interactive mode asks once and stores approval
 // (docs/03-config-kardus-yml.md section 7).
 func (a *app) ensureTrust(req config.TrustRequirements) error {
-	if len(req.EnvNames) == 0 && len(req.NetworkAllow) == 0 {
+	if len(req.EnvNames) == 0 && len(req.NetworkAllow) == 0 && req.LocalSHA256 == "" {
 		return nil
 	}
 	ts, err := config.LoadTrustStore(a.paths.TrustStoreFile())
@@ -132,18 +212,27 @@ func (a *app) ensureTrust(req config.TrustRequirements) error {
 		return err
 	}
 	missingEnv, missingAllow := ts.Check(req)
-	if len(missingEnv) == 0 && len(missingAllow) == 0 {
+	localPending := ts.LocalPending(req)
+	if len(missingEnv) == 0 && len(missingAllow) == 0 && !localPending {
 		return nil
 	}
 	if !a.interactive() {
 		return ts.RequireApproved(req)
 	}
-	fmt.Fprintf(a.io.Err, "The project manifest in %s requests:\n", req.RepoPath)
+	if len(missingEnv) > 0 || len(missingAllow) > 0 {
+		fmt.Fprintf(a.io.Err, "The project manifest in %s requests:\n", req.RepoPath)
+	}
 	if len(missingEnv) > 0 {
 		fmt.Fprintf(a.io.Err, "  workstation env values: %s\n", strings.Join(missingEnv, ", "))
 	}
 	if len(missingAllow) > 0 {
 		fmt.Fprintf(a.io.Err, "  network.allow egress:   %s\n", strings.Join(missingAllow, ", "))
+	}
+	if localPending {
+		fmt.Fprintf(a.io.Err, "The local manifest %s is new or changed and sets:\n", req.LocalPath)
+		for _, f := range req.LocalFields {
+			fmt.Fprintf(a.io.Err, "  %s\n", f)
+		}
 	}
 	ok, err := a.confirm("Approve and remember for this repository?")
 	if err != nil {
@@ -168,11 +257,8 @@ func (a *app) collectEnv(bt *boxTarget) ([]string, error) {
 		values[k] = v
 	}
 	if bt.box.EnvFile != "" {
-		base := bt.lc.ProjectDir
-		if bt.box.Identity.Scope == spec.ScopeGlobal || base == "" {
-			base = filepath.Dir(bt.lc.GlobalPath)
-		}
-		bindings, err := config.LoadEnvFile(base, bt.box.EnvFile)
+		// envFilePath also tells tar sync which file to leave out of /workspace.
+		bindings, err := config.LoadEnvFile("", envFilePath(bt))
 		if err != nil {
 			return nil, err
 		}
@@ -312,6 +398,15 @@ func (a *app) agentExec(ctx context.Context, target string, req protocol.ExecReq
 	if err != nil {
 		return execResult{}, err
 	}
+	doneWatch := make(chan struct{})
+	defer close(doneWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = st.Close()
+		case <-doneWatch:
+		}
+	}()
 	defer st.Close()
 	if stdin != nil {
 		go func() {

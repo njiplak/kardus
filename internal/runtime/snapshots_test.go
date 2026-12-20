@@ -1,12 +1,16 @@
 package runtime
 
 import (
+	"archive/tar"
 	"context"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"ilzam.dev/kardus/internal/spec"
 )
 
 func TestPodmanSnapshotRollbackAndClone(t *testing.T) {
@@ -26,7 +30,8 @@ func TestPodmanSnapshotRollbackAndClone(t *testing.T) {
 	}
 
 	// Snapshot commits container image + exports /workspace volume.
-	snap, err := drv.Snapshot(ctx, res.ID, "before-refactor", snapRoot)
+	r.images = map[string]bool{}
+	snap, err := drv.Snapshot(ctx, res.ID, "before-refactor", snapRoot, false)
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
@@ -37,10 +42,9 @@ func TestPodmanSnapshotRollbackAndClone(t *testing.T) {
 		t.Fatalf("expected commit and volume export, calls: %v", r.calls)
 	}
 
-	// Seed the fake exported tar file and image presence so Rollback and Clone proceed.
 	volTar := filepath.Join(snapRoot, res.ID, "before-refactor", "workspace.tar")
-	if err := os.WriteFile(volTar, []byte("tar"), 0o600); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(volTar); err != nil {
+		t.Fatalf("snapshot workspace archive: %v", err)
 	}
 
 	// Rollback recreates the container from the snapshot image with hardening + firewall.
@@ -61,6 +65,10 @@ func TestPodmanSnapshotRollbackAndClone(t *testing.T) {
 	creates := r.find("create")
 	if len(creates) != 1 || !slices.Contains(creates[0], snap.SnapshotID) {
 		t.Fatalf("Rollback did not recreate from snapshot image: %v", creates)
+	}
+	wantDigestLabel := "--label=dev.ilzam.kardus.image_digest=sha256:" + "abababababababababababababababababababababababababababababababab"
+	if !slices.Contains(creates[0], wantDigestLabel) {
+		t.Fatalf("Rollback did not record sha256 image digest label %q: %v", wantDigestLabel, creates[0])
 	}
 	assertHardened(t, "rollback box", creates[0])
 	if len(r.find("volume", "import")) != 1 || len(r.find("unshare")) != 1 {
@@ -97,4 +105,110 @@ func (s *snapRunner) Run(ctx context.Context, stdin io.Reader, args ...string) (
 		return nil, &CommandError{Args: args, ExitCode: 1}
 	}
 	return s.recordingRunner.Run(ctx, stdin, args...)
+}
+
+// A /workspace link that "podman volume import" rejects must fail snap create, and must
+// fail rollback before anything is removed (bug_findings R1). An existing name needs force (R9).
+func TestSnapshotRejectsUnrestorableLinksAndDuplicates(t *testing.T) {
+	ctx := context.Background()
+	r := newRunner()
+	drv := newDriver(r)
+	snapRoot := t.TempDir()
+	p := baseParams()
+	p.Services = nil
+	res, err := drv.Create(ctx, p)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	r.images = map[string]bool{}
+
+	r.exportTar = tarOf([]*tar.Header{
+		{Name: "./abs", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+		{Name: "./node_modules/.bin/x", Typeflag: tar.TypeSymlink, Linkname: "../x/bin.js"},
+		{Name: "./up", Typeflag: tar.TypeSymlink, Linkname: "../../.."},
+	})
+	r.calls = nil
+	if _, err := drv.Snapshot(ctx, res.ID, "bad", snapRoot, false); err == nil || !strings.Contains(err.Error(), `"up"`) {
+		t.Fatalf("Snapshot with escaping link: err = %v", err)
+	}
+	if len(r.find("commit")) != 0 {
+		t.Fatalf("Snapshot committed an image it cannot restore: %v", r.calls)
+	}
+	if _, err := os.Stat(filepath.Join(snapRoot, res.ID, "bad")); !os.IsNotExist(err) {
+		t.Fatalf("failed snapshot left files behind: %v", err)
+	}
+
+	// Absolute and inside links are restorable, as podman accepts them.
+	r.exportTar = tarOf([]*tar.Header{
+		{Name: "./abs", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+		{Name: "./node_modules/.bin/x", Typeflag: tar.TypeSymlink, Linkname: "../x/bin.js"},
+		{Name: "./hard", Typeflag: tar.TypeLink, Linkname: "./node_modules/x/bin.js"},
+	})
+	snap, err := drv.Snapshot(ctx, res.ID, "good", snapRoot, false)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	r.images[snap.SnapshotID] = true
+	if _, err := drv.Snapshot(ctx, res.ID, "good", snapRoot, false); err == nil || spec.ExitCode(err) != spec.ExitUsageConfig {
+		t.Fatalf("duplicate snapshot name: err = %v, want usage error", err)
+	}
+	r.calls = nil
+	if _, err := drv.Snapshot(ctx, res.ID, "good", snapRoot, true); err != nil {
+		t.Fatalf("Snapshot --force: %v", err)
+	}
+	// --force removes the replaced image by its ID, never by the tag that now names the new one.
+	if rmis := r.find("rmi"); len(rmis) != 1 || !strings.HasPrefix(rmis[0][1], "sha256:") {
+		t.Fatalf("Snapshot --force rmi calls = %v, want one by image ID", rmis)
+	}
+
+	// An older snapshot archive with an escaping link fails before rollback removes anything.
+	volTar := filepath.Join(snapRoot, res.ID, "good", "workspace.tar")
+	if err := os.WriteFile(volTar, tarOf([]*tar.Header{{Name: "./up", Typeflag: tar.TypeSymlink, Linkname: "../../.."}}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.calls = nil
+	if _, err := drv.Rollback(ctx, res.ID, "good", snapRoot, p); err == nil {
+		t.Fatal("Rollback of an unrestorable snapshot succeeded")
+	}
+	if len(r.find("rm")) != 0 || len(r.find("stop")) != 0 || len(r.find("volume", "rm")) != 0 {
+		t.Fatalf("Rollback removed the box before the archive check: %v", r.calls)
+	}
+}
+
+// A failed volume import still recreates the container, so the box stays visible.
+func TestRollbackRecreatesContainerWhenImportFails(t *testing.T) {
+	ctx := context.Background()
+	r := newRunner()
+	snapRoot := t.TempDir()
+	p := baseParams()
+	p.Services = nil
+	drv := newDriver(r)
+	res, err := drv.Create(ctx, p)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	r.images = map[string]bool{}
+	snap, err := drv.Snapshot(ctx, res.ID, "s1", snapRoot, false)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	r.images[snap.SnapshotID] = true
+	drv.Runner = &failImportRunner{r}
+	r.calls = nil
+	if _, err := drv.Rollback(ctx, res.ID, "s1", snapRoot, p); err == nil || !strings.Contains(err.Error(), "run kardus snap rollback again") {
+		t.Fatalf("Rollback with failing import: err = %v", err)
+	}
+	if creates := r.find("create"); len(creates) != 1 || !slices.Contains(creates[0], snap.SnapshotID) {
+		t.Fatalf("Rollback did not recreate the container after a failed import: %v", r.calls)
+	}
+}
+
+type failImportRunner struct{ *recordingRunner }
+
+func (f *failImportRunner) Run(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
+	if len(args) >= 2 && args[0] == "volume" && args[1] == "import" {
+		f.calls = append(f.calls, args)
+		return nil, &CommandError{Args: args, ExitCode: 125, Stderr: "no space left on device"}
+	}
+	return f.recordingRunner.Run(ctx, stdin, args...)
 }

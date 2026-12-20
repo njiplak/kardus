@@ -48,7 +48,7 @@ func (a *app) runSh(ctx context.Context, name string, forwardAgent bool) error {
 	if !ttyCheck(a.io.In) {
 		return spec.UsageError("kardus sh needs an interactive terminal; use kardus run for scripts", nil)
 	}
-	bt, err := a.resolveBox(name)
+	bt, err := a.resolveExistingBox(name)
 	if err != nil {
 		return err
 	}

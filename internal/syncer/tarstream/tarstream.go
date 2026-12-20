@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -27,8 +28,9 @@ const (
 
 // ArchiveStats summarizes files streamed during Archive.
 type ArchiveStats struct {
-	Files int   `json:"files"`
-	Bytes int64 `json:"bytes"`
+	Files   int      `json:"files"`
+	Bytes   int64    `json:"bytes"`
+	Skipped []string `json:"skipped,omitempty"`
 }
 
 // ExtractOptions bounds extraction resource usage. Zero fields use defaults.
@@ -45,6 +47,7 @@ type ExtractStats struct {
 	Symlinks        int      `json:"symlinks"`
 	Bytes           int64    `json:"bytes"`
 	SkippedSymlinks []string `json:"skipped_symlinks,omitempty"`
+	SkippedPaths    []string `json:"skipped_paths,omitempty"`
 }
 
 // ValidateSubpath validates an optional relative subpath inside /workspace for "sync pull".
@@ -71,9 +74,19 @@ func ValidateSubpath(raw string) (string, error) {
 }
 
 // Archive streams srcDir as a POSIX tar archive to w, skipping entries matching excludes.
-func Archive(srcDir string, excludes []string, w io.Writer) (ArchiveStats, error) {
+// It also never sends the regular files named in skipFiles (workstation secrets such as
+// the env_file, docs/02-security-and-os-portability.md section 6). Those files match by
+// identity, not by name, so other spellings and hard links of the same file stay out too.
+func Archive(srcDir string, excludes, skipFiles []string, w io.Writer) (ArchiveStats, error) {
 	var stats ArchiveStats
 	tw := tar.NewWriter(w)
+
+	var skip []os.FileInfo
+	for _, p := range skipFiles {
+		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+			skip = append(skip, info)
+		}
+	}
 
 	err := filepath.WalkDir(srcDir, func(fullPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -124,6 +137,10 @@ func Archive(srcDir string, excludes []string, w io.Writer) (ArchiveStats, error
 			return tw.WriteHeader(hdr)
 
 		case mode.IsRegular():
+			if slices.ContainsFunc(skip, func(s os.FileInfo) bool { return os.SameFile(s, info) }) {
+				stats.Skipped = append(stats.Skipped, rel)
+				return nil
+			}
 			hdr := &tar.Header{
 				Name:     rel,
 				Typeflag: tar.TypeReg,
@@ -202,6 +219,7 @@ func isExcluded(rel string, isDir bool, patterns []string) bool {
 //  2. Never follow symlinks during extraction.
 //  3. Skip any symlink whose resolved target escapes destDir.
 //  4. Confine all filesystem writes inside os.Root.
+//  5. Skip workstation control paths (.git, .hg, kardus.local.yml, and the root kardus.yml).
 func Extract(r io.Reader, destDir string, opts ExtractOptions) (ExtractStats, error) {
 	if opts.MaxFileBytes <= 0 {
 		opts.MaxFileBytes = DefaultMaxFileBytes
@@ -223,6 +241,13 @@ func Extract(r io.Reader, destDir string, opts ExtractOptions) (ExtractStats, er
 	defer root.Close()
 
 	var stats ExtractStats
+	skippedPaths := map[string]struct{}{}
+	skipProtected := func(p string) {
+		if _, ok := skippedPaths[p]; !ok {
+			skippedPaths[p] = struct{}{}
+			stats.SkippedPaths = append(stats.SkippedPaths, p)
+		}
+	}
 	tr := tar.NewReader(r)
 	entries := 0
 
@@ -249,6 +274,10 @@ func Extract(r io.Reader, destDir string, opts ExtractOptions) (ExtractStats, er
 			return stats, err
 		}
 		if skipRoot {
+			continue
+		}
+		if p, ok := protectedPath(rel); ok {
+			skipProtected(p)
 			continue
 		}
 
@@ -300,7 +329,7 @@ func Extract(r io.Reader, destDir string, opts ExtractOptions) (ExtractStats, er
 			stats.Bytes += n
 
 		case tar.TypeSymlink:
-			if !symlinkTargetSafe(rel, hdr.Linkname) {
+			if !symlinkTargetSafe(root, rel, hdr.Linkname) {
 				stats.SkippedSymlinks = append(stats.SkippedSymlinks, rel)
 				continue
 			}
@@ -325,6 +354,11 @@ func Extract(r io.Reader, destDir string, opts ExtractOptions) (ExtractStats, er
 			targetRel, skipTarget, err := cleanEntryPath(hdr.Linkname)
 			if err != nil || skipTarget {
 				return stats, spec.PolicyError(fmt.Sprintf("unsafe hardlink target %q for %q", hdr.Linkname, rel), err)
+			}
+			// A link to a protected file would let a later entry write through it.
+			if _, ok := protectedPath(targetRel); ok {
+				skipProtected(rel)
+				continue
 			}
 			if err := ensureNoSymlinkPath(root, rel, false); err != nil {
 				return stats, err
@@ -380,20 +414,113 @@ func cleanEntryPath(raw string) (cleaned string, isRoot bool, err error) {
 	return c, false, nil
 }
 
-// symlinkTargetSafe reports whether a symlink at rel pointing to linkname stays strictly
-// inside the destination root directory.
-func symlinkTargetSafe(rel, linkname string) bool {
-	if linkname == "" || strings.ContainsRune(linkname, '\x00') || strings.ContainsRune(linkname, '\\') {
-		return false
+// maxSymlinkHops bounds symlink resolution, matching the Linux kernel limit.
+const maxSymlinkHops = 40
+
+// symlinkTargetSafe reports whether a symlink at rel pointing to linkname resolves strictly
+// inside root. It follows symlinks that already exist in root one hop at a time.
+//
+// The target must be in clean form: any ".." parts come before all name parts. A ".." after
+// a name is refused, because that name can be a symlink now or after a later tar entry, so
+// lexical cleaning cannot predict where the ".." lands (for example "y -> ." followed by
+// "z -> y/../secret"). Leading ".." parts climb through real directories only, because
+// ensureNoSymlinkPath keeps every parent directory of an extracted entry a real directory.
+func symlinkTargetSafe(root *os.Root, rel, linkname string) bool {
+	_, ok := resolveInRoot(root, splitRel(path.Dir(rel)), linkname, 0)
+	return ok
+}
+
+// resolveInRoot resolves target relative to the real directory base inside root and returns
+// the resolved path parts. Missing parts resolve lexically, so dangling links stay allowed
+// as long as they point inside root.
+func resolveInRoot(root *os.Root, base []string, target string, hops int) ([]string, bool) {
+	if target == "" || strings.ContainsRune(target, '\x00') || strings.ContainsRune(target, '\\') {
+		return nil, false
 	}
-	if strings.HasPrefix(linkname, "/") || filepath.IsAbs(linkname) {
-		return false
+	if strings.HasPrefix(target, "/") || filepath.IsAbs(target) {
+		return nil, false
 	}
-	resolved := path.Clean(path.Join(path.Dir(rel), linkname))
-	if resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/") {
-		return false
+	cur := slices.Clone(base)
+	seenName := false
+	for _, part := range strings.Split(target, "/") {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if seenName || len(cur) == 0 {
+				return nil, false
+			}
+			cur = cur[:len(cur)-1]
+			continue
+		}
+		seenName = true
+		next := append(slices.Clone(cur), part)
+		name := strings.Join(next, "/")
+		info, err := root.Lstat(name)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if hops >= maxSymlinkHops {
+			return nil, false
+		}
+		link, err := root.Readlink(name)
+		if err != nil {
+			return nil, false
+		}
+		var ok bool
+		if cur, ok = resolveInRoot(root, cur, link, hops+1); !ok {
+			return nil, false
+		}
 	}
-	return true
+	return cur, true
+}
+
+func splitRel(rel string) []string {
+	if rel == "." || rel == "" {
+		return nil
+	}
+	return strings.Split(rel, "/")
+}
+
+// protectedPath reports whether rel is, or lies inside, a workstation control path that
+// sync pull must never write: version control metadata (.git, .hg), whose config and hooks
+// run code on the workstation, the kardus.local.yml override (env_file, host, network), and
+// the root kardus.yml. It returns the shortest protected prefix of rel.
+func protectedPath(rel string) (string, bool) {
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		if isVCSDir(part) || namesEqual(part, "kardus.local.yml") || (i == 0 && namesEqual(part, "kardus.yml")) {
+			return strings.Join(parts[:i+1], "/"), true
+		}
+	}
+	return "", false
+}
+
+func isVCSDir(name string) bool {
+	return namesEqual(name, ".git") || namesEqual(name, ".hg")
+}
+
+// namesEqual compares a tar path part with a protected name the way case-insensitive
+// workstation filesystems do. It ignores case, the code points HFS+ drops from names (the
+// same list as git's is_hfs_dotgit), and trailing dots and spaces that Windows drops.
+func namesEqual(name, protected string) bool {
+	name = strings.Map(func(r rune) rune {
+		if isHFSIgnorable(r) {
+			return -1
+		}
+		return r
+	}, name)
+	name = strings.TrimRight(name, ". ")
+	return strings.EqualFold(name, protected)
+}
+
+func isHFSIgnorable(r rune) bool {
+	switch {
+	case r >= 0x200c && r <= 0x200f, r >= 0x202a && r <= 0x202e, r >= 0x206a && r <= 0x206f, r == 0xfeff:
+		return true
+	}
+	return false
 }
 
 // ensureNoSymlinkPath checks every ancestor directory component (and optionally the leaf)

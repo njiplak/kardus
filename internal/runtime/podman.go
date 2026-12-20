@@ -1,9 +1,9 @@
 package runtime
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -814,13 +814,12 @@ func (p *Podman) ReadEnv(ctx context.Context, id string) ([]EnvVar, error) {
 	return ParseEnvFile(out), nil
 }
 
-// ParseEnvFile parses strict KEY=VALUE lines and skips malformed lines.
+// ParseEnvFile parses strict KEY=VALUE lines and skips malformed lines. It splits on "\n"
+// only, so a value keeps a trailing "\r" and no line length limit drops later entries.
 func ParseEnvFile(data []byte) []EnvVar {
 	var vars []EnvVar
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	for sc.Scan() {
-		k, v, ok := strings.Cut(sc.Text(), "=")
+	for line := range strings.SplitSeq(string(data), "\n") {
+		k, v, ok := strings.Cut(line, "=")
 		if !ok || spec.ValidateEnvKey(k) != nil {
 			continue
 		}
@@ -865,6 +864,11 @@ func (p *Podman) Exec(ctx context.Context, id string, o ExecOptions) (int, error
 		fmt.Fprintf(o.Stderr, "kardus: not passing %s through podman exec (reserved for the host process); read them from %s inside the box\n",
 			strings.Join(skipped, ", "), EnvFilePath)
 	}
+	var token string
+	if o.StopOnCancel {
+		token = rand.Text()
+		safe = append(safe, EnvVar{Key: ExecTokenEnv, Value: token})
+	}
 	o.Env = safe
 	cmd := mk(ctx, bin, ExecArgs(id, o)...)
 	for _, e := range safe {
@@ -873,6 +877,9 @@ func (p *Podman) Exec(ctx context.Context, id string, o ExecOptions) (int, error
 	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = o.Stdin, o.Stdout, o.Stderr
 	err := cmd.Run()
+	if token != "" && ctx.Err() != nil {
+		p.stopTagged(token)
+	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		return ee.ExitCode(), nil
@@ -881,6 +888,20 @@ func (p *Podman) Exec(ctx context.Context, id string, o ExecOptions) (int, error
 		return spec.ExitRunSetup, spec.PrerequisiteError("run podman exec", err)
 	}
 	return 0, nil
+}
+
+// stopTagged stops the box processes tagged with token. It re-executes the agent under
+// "podman unshare": the host user can signal box processes but cannot read their
+// /proc/<pid>/environ, while root in the rootless user namespace can. (The agent binary
+// mounted in a box is not executable for box root under --userns=auto.) It uses its own
+// context because the request context has ended.
+func (p *Podman) stopTagged(token string) {
+	if p.SelfPath == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, _ = p.run(ctx, "unshare", p.SelfPath, "agent", "exec-stop", "--token", token)
 }
 
 // FirewallMissing lists running Kardus containers whose namespace lacks the Kardus table.

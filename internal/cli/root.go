@@ -356,6 +356,7 @@ func newAgentCmd(ioStreams IO) *cobra.Command {
 		newAgentFirewallCmd(),
 		newAgentProxyCmd(),
 		newAgentSSHRelayCmd(ioStreams),
+		newAgentExecStopCmd(),
 		newAgentDaemonCmd(ioStreams),
 	)
 	return cmd

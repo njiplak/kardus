@@ -50,7 +50,7 @@ func newExposeCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 }
 
 func (a *app) runExpose(ctx context.Context, boxName string, boxPort, localPort int) error {
-	bt, err := a.resolveBox(boxName)
+	bt, err := a.resolveExistingBox(boxName)
 	if err != nil {
 		return err
 	}

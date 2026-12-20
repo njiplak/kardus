@@ -6,12 +6,44 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	goruntime "runtime"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
 )
+
+// withNetNSConn enters netnsPath on a dedicated OS thread without attempting to restore
+// back to the host's init_net afterward. Inside "podman unshare" (a rootless userns),
+// switching into the container's netns succeeds, whereas mdlayher/socket's restore back
+// to init_net fails with EPERM because the unprivileged userns does not own init_net.
+// Returning from the goroutine while still locked lets the Go runtime terminate that
+// single OS thread cleanly.
+func withNetNSConn(netnsPath string, fn func(*nftables.Conn) error) error {
+	fd, err := unix.Open(netnsPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open network namespace %s: %w", netnsPath, err)
+	}
+	defer unix.Close(fd)
+
+	errCh := make(chan error, 1)
+	go func() {
+		goruntime.LockOSThread()
+		if err := unix.Setns(fd, unix.CLONE_NEWNET); err != nil {
+			errCh <- fmt.Errorf("enter network namespace %s: %w", netnsPath, err)
+			return
+		}
+		conn, err := nftables.New(nftables.AsLasting())
+		if err != nil {
+			errCh <- fmt.Errorf("open nftables connection: %w", err)
+			return
+		}
+		defer conn.CloseLasting()
+		errCh <- fn(conn)
+	}()
+	return <-errCh
+}
 
 // InstallFirewall installs the Kardus egress table in the network namespace at netnsPath.
 // The caller must hold CAP_NET_ADMIN over that namespace (the agent re-executes itself
@@ -21,57 +53,45 @@ func InstallFirewall(netnsPath string, fs FirewallSpec) error {
 	if err != nil {
 		return err
 	}
-	fd, err := unix.Open(netnsPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("open network namespace %s: %w", netnsPath, err)
-	}
-	defer unix.Close(fd)
+	return withNetNSConn(netnsPath, func(conn *nftables.Conn) error {
+		if present, err := tablePresent(conn); err != nil {
+			return err
+		} else if present {
+			conn.DelTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: FirewallTable})
+		}
 
-	conn, err := nftables.New(nftables.WithNetNSFd(fd))
-	if err != nil {
-		return fmt.Errorf("open nftables connection: %w", err)
-	}
-
-	if present, err := tablePresent(conn); err != nil {
-		return err
-	} else if present {
-		conn.DelTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: FirewallTable})
-	}
-
-	table := conn.AddTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: FirewallTable})
-	policy := nftables.ChainPolicyAccept
-	if fs.DefaultDrop {
-		policy = nftables.ChainPolicyDrop
-	}
-	chain := conn.AddChain(&nftables.Chain{
-		Name:     "egress",
-		Table:    table,
-		Type:     nftables.ChainTypeFilter,
-		Hooknum:  nftables.ChainHookOutput,
-		Priority: nftables.ChainPriorityFilter,
-		Policy:   &policy,
+		table := conn.AddTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: FirewallTable})
+		policy := nftables.ChainPolicyAccept
+		if fs.DefaultDrop {
+			policy = nftables.ChainPolicyDrop
+		}
+		chain := conn.AddChain(&nftables.Chain{
+			Name:     "egress",
+			Table:    table,
+			Type:     nftables.ChainTypeFilter,
+			Hooknum:  nftables.ChainHookOutput,
+			Priority: nftables.ChainPriorityFilter,
+			Policy:   &policy,
+		})
+		for _, exprs := range rules {
+			conn.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
+		}
+		if err := conn.Flush(); err != nil {
+			return fmt.Errorf("install nftables rules: %w", err)
+		}
+		return nil
 	})
-	for _, exprs := range rules {
-		conn.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: exprs})
-	}
-	if err := conn.Flush(); err != nil {
-		return fmt.Errorf("install nftables rules: %w", err)
-	}
-	return nil
 }
 
 // FirewallInstalled reports whether the Kardus table exists in the namespace at netnsPath.
 func FirewallInstalled(netnsPath string) (bool, error) {
-	fd, err := unix.Open(netnsPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return false, fmt.Errorf("open network namespace %s: %w", netnsPath, err)
-	}
-	defer unix.Close(fd)
-	conn, err := nftables.New(nftables.WithNetNSFd(fd))
-	if err != nil {
-		return false, fmt.Errorf("open nftables connection: %w", err)
-	}
-	return tablePresent(conn)
+	var present bool
+	err := withNetNSConn(netnsPath, func(conn *nftables.Conn) error {
+		var err error
+		present, err = tablePresent(conn)
+		return err
+	})
+	return present, err
 }
 
 func tablePresent(conn *nftables.Conn) (bool, error) {

@@ -60,7 +60,10 @@ func compareVersion(a, b [3]int) int {
 }
 
 // DaemonUnitContent renders the systemd --user unit for "kardus agent daemon".
-// KillMode=process ensures upgrading or restarting the daemon leaves running box containers untouched.
+// Delegate=yes propagates the user manager's cgroup controllers (cpu, memory, pids) into
+// the daemon's cgroup (matching upstream podman.service) so rootless Podman can enforce
+// resource limits. KillMode=process ensures upgrading or restarting the daemon leaves
+// running box containers untouched.
 func DaemonUnitContent(home, agentVersion string) string {
 	bin := strings.TrimRight(home, "/") + "/" + hostclient.AgentDir + "/" + agentVersion + "/kardus"
 	return fmt.Sprintf(`[Unit]
@@ -73,6 +76,7 @@ ExecStart=%s agent daemon
 Restart=on-failure
 RestartSec=2
 KillMode=process
+Delegate=yes
 
 [Install]
 WantedBy=default.target

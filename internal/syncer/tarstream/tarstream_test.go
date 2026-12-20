@@ -44,7 +44,7 @@ func TestArchiveExcludesAndExtractRoundTrip(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	stats, err := Archive(src, []string{".git", "node_modules", "**/*.log"}, &buf)
+	stats, err := Archive(src, []string{".git", "node_modules", "**/*.log"}, nil, &buf)
 	if err != nil {
 		t.Fatalf("Archive: %v", err)
 	}
@@ -208,6 +208,11 @@ func FuzzExtractTar(f *testing.F) {
 	seed("/etc/passwd", tar.TypeReg, "", "bad")
 	seed("sub/link", tar.TypeSymlink, "../../outside", "")
 	seed("sub/oklink", tar.TypeSymlink, "../ok.txt", "")
+	seed(".git/config", tar.TypeReg, "", "[core]\n\tfsmonitor = touch pwned\n")
+	f.Add(mkTar(f,
+		ent{name: "y", tf: tar.TypeSymlink, link: "."},
+		ent{name: "z", tf: tar.TypeSymlink, link: "y/../canary.txt"},
+	))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		parent := t.TempDir()
@@ -236,21 +241,9 @@ func FuzzExtractTar(f *testing.F) {
 				t.Fatalf("tar extraction escaped destDir and created %q in parent", e.Name())
 			}
 		}
-		// Any created symlink inside dest must resolve inside dest.
-		_ = filepath.WalkDir(dest, func(p string, d os.DirEntry, walkErr error) error {
-			if walkErr != nil || d.Type()&os.ModeSymlink == 0 {
-				return nil
-			}
-			link, err := os.Readlink(p)
-			if err != nil {
-				return nil
-			}
-			rel, _ := filepath.Rel(dest, p)
-			if !symlinkTargetSafe(filepath.ToSlash(rel), link) {
-				t.Fatalf("escaping symlink created at %q -> %q", rel, link)
-			}
-			return nil
-		})
+		// Any created symlink inside dest must resolve inside dest, following link chains.
+		assertLinksConfined(t, dest)
+		assertNoProtectedPaths(t, dest)
 	})
 }
 

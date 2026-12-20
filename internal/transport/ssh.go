@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"ilzam.dev/kardus/internal/spec"
 )
@@ -34,6 +36,32 @@ type SSH struct {
 // sshStderrTail bounds the stderr kept for error messages.
 const sshStderrTail = 64 << 10
 
+// maxSocketPath is the smallest Unix socket path size (sun_path) of the supported
+// workstations: 104 bytes on macOS.
+const maxSocketPath = 104
+
+// socketFallbackBase holds the short per-user control socket directory (tests replace it).
+var socketFallbackBase = "/tmp"
+
+// controlPath returns s.ControlPath when OpenSSH can bind it: the 40-character %C hash and
+// the 17-character temporary suffix OpenSSH adds while it creates the master must fit in
+// sun_path. A deep XDG_CACHE_HOME falls back to a private directory under /tmp, and to
+// "none" (no connection sharing) when that directory is not safe to use.
+func (s *SSH) controlPath() string {
+	if s.ControlPath == "" || len(strings.ReplaceAll(s.ControlPath, "%C", strings.Repeat("0", 40)))+17 < maxSocketPath {
+		return s.ControlPath
+	}
+	dir := filepath.Join(socketFallbackBase, "kardus-ssh-"+strconv.Itoa(os.Getuid()))
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return "none"
+	}
+	// Another local user can create the directory first, so use it only when it is ours.
+	if !privateDir(dir) {
+		return "none"
+	}
+	return filepath.Join(dir, "%C")
+}
+
 // baseArgs builds the ssh options shared by streams, TTYs, and tunnels.
 func (s *SSH) baseArgs(target Target) ([]string, error) {
 	persist := s.ControlPersist
@@ -48,11 +76,13 @@ func (s *SSH) baseArgs(target Target) ([]string, error) {
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=3",
 	)
-	if s.ControlPath != "" {
-		if err := os.MkdirAll(filepath.Dir(s.ControlPath), 0o700); err != nil {
-			return nil, spec.TransportError("create ssh control socket directory", err)
+	if cp := s.controlPath(); cp != "" {
+		if cp != "none" {
+			if err := os.MkdirAll(filepath.Dir(cp), 0o700); err != nil {
+				return nil, spec.TransportError("create ssh control socket directory", err)
+			}
 		}
-		args = append(args, "-o", "ControlPath="+s.ControlPath)
+		args = append(args, "-o", "ControlPath="+cp)
 	}
 	if target.Port != 0 {
 		args = append(args, "-p", strconv.Itoa(target.Port))
@@ -85,7 +115,19 @@ func (s *SSH) command(ctx context.Context, rawTarget string, flags []string, rem
 	if s.Verbose && s.Log != nil {
 		fmt.Fprintf(s.Log, "kardus: exec %s %s\n", bin, strings.Join(args, " "))
 	}
-	return exec.CommandContext(ctx, bin, args...), nil
+	cmd := exec.CommandContext(ctx, bin, args...)
+	// Do not wait forever if a background ControlPersist master inherits stdio pipes.
+	cmd.WaitDelay = 250 * time.Millisecond
+	return cmd, nil
+}
+
+// ignoreWaitDelay treats exec.ErrWaitDelay as success: ssh exited 0, and only a helper
+// child (such as a ProxyCommand under ControlPersist) still held an I/O pipe open.
+func ignoreWaitDelay(err error) error {
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return nil
+	}
+	return err
 }
 
 // OpenStream runs "ssh -T <target> <remoteArgs...>" with piped stdin and stdout.
@@ -128,7 +170,7 @@ func (s *SSH) RunTTY(ctx context.Context, sshTarget string, remoteArgs []string,
 		return 0, err
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = opts.Stdin, opts.Stdout, opts.Stderr
-	err = cmd.Run()
+	err = ignoreWaitDelay(cmd.Run())
 	if code := ExitCode(err); code >= 0 {
 		return code, nil
 	}
@@ -152,7 +194,7 @@ func (s *SSH) ForwardLocal(ctx context.Context, sshTarget string, opts TunnelOpt
 	if err != nil {
 		return err
 	}
-	if err := cmd.Run(); err != nil && ctx.Err() == nil {
+	if err := ignoreWaitDelay(cmd.Run()); err != nil && ctx.Err() == nil {
 		return transportErr(sshTarget, err)
 	}
 	return nil
@@ -165,7 +207,7 @@ func transportErr(target string, err error) error {
 type sshStream struct {
 	cmd      *exec.Cmd
 	stdin    io.WriteCloser
-	stdout   io.Reader
+	stdout   io.ReadCloser
 	tail     *tailBuffer
 	waitOnce sync.Once
 	waitErr  error
@@ -178,7 +220,7 @@ func (s *sshStream) StderrTail() string    { return s.tail.String() }
 
 func (s *sshStream) Wait() error {
 	s.waitOnce.Do(func() {
-		s.waitErr = s.cmd.Wait()
+		s.waitErr = ignoreWaitDelay(s.cmd.Wait())
 		s.done.Store(true)
 	})
 	return s.waitErr
@@ -190,6 +232,7 @@ func (s *sshStream) Close() error {
 	if !s.done.Load() && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
 	}
+	_ = s.stdout.Close()
 	_ = s.Wait()
 	return nil
 }

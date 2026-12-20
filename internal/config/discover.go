@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -178,6 +179,13 @@ func findGitRoot(startDir, absHome string) string {
 		}
 		dir = parent
 	}
+}
+
+// gitTracks reports whether git tracks file. Without git or outside a work tree it
+// reports false, and the trust approval in the CLI still covers the file.
+func gitTracks(file string) bool {
+	cmd := exec.Command("git", "-C", filepath.Dir(file), "ls-files", "--error-unmatch", "--", filepath.Base(file))
+	return cmd.Run() == nil
 }
 
 func pathExists(p string) bool {

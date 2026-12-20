@@ -165,6 +165,7 @@ func (a *app) runUp(ctx context.Context, name string, o upOptions) error {
 	}
 
 	if existing == nil {
+		a.infof("Creating box %s on %s (pulling images if not cached)...", box.Identity.Box, host)
 		params, err := createParams(box, o.allowUnlimited)
 		if err != nil {
 			return err
@@ -190,6 +191,7 @@ func (a *app) runUp(ctx context.Context, name string, o upOptions) error {
 	if box.IdleTimeout > 0 {
 		idle = box.IdleTimeout.String()
 	}
+	a.infof("Starting box %s on %s and installing namespace firewall...", box.Identity.Box, host)
 	var started protocol.StatusResult
 	if err := rpc.Call(ctx, protocol.MethodBoxStart, protocol.BoxStartParams{ID: bt.id(), IdleTimeout: idle}, &started); err != nil {
 		return err
@@ -199,12 +201,27 @@ func (a *app) runUp(ctx context.Context, name string, o upOptions) error {
 		return err
 	}
 
-	if res.Created {
+	// Hooks run only after the initial sync, so OnCreateDone also covers boxes whose state
+	// file predates InitialSyncDone.
+	syncDone := existing != nil && existing.State != nil && (existing.State.InitialSyncDone || existing.State.OnCreateDone)
+	needSync := box.Sync.Mode == "push-on-up" || (box.Sync.Mode == "git" && (res.Created || !syncDone))
+	if needSync {
+		a.infof("Syncing workspace (%s)...", box.Sync.Mode)
 		syncWarnings, err := a.syncOnUp(ctx, bt, rpc.Target())
 		if err != nil {
 			return err
 		}
 		res.Warnings = append(res.Warnings, syncWarnings...)
+		if box.Sync.Mode == "git" {
+			done := true
+			if err := rpc.Call(ctx, protocol.MethodBoxStateUpdate, protocol.BoxStateUpdateParams{ID: bt.id(), InitialSyncDone: &done}, nil); err != nil {
+				// The push already succeeded. An older host agent rejects this field, and
+				// failing here would block every git-mode up until the agent is upgraded.
+				w := fmt.Sprintf("cannot record the initial sync on %s (upgrade the host agent): %v", host, err)
+				a.warnf("%s", w)
+				res.Warnings = append(res.Warnings, w)
+			}
+		}
 	}
 
 	hooksDone := existing != nil && existing.State != nil && existing.State.OnCreateDone

@@ -66,7 +66,7 @@ func runExec(ctx context.Context, d runtime.Driver, req protocol.ExecRequest, st
 			return 0, err
 		}
 		return d.Exec(ctx, req.BoxID, runtime.ExecOptions{
-			Command: req.Command, TTY: req.TTY, Workdir: req.Workdir, Env: env,
+			Command: req.Command, TTY: req.TTY, Workdir: req.Workdir, Env: env, StopOnCancel: true,
 			Stdin: stdin, Stdout: stdout, Stderr: stderr,
 		})
 
@@ -194,6 +194,8 @@ func runTarExec(ctx context.Context, d runtime.Driver, req protocol.ExecRequest,
 			if err != nil {
 				return 0, err
 			}
+			// A leading "./" stops tar from reading a path such as "--to-command=sh" as an option.
+			sub = "./" + sub
 		}
 		return d.Exec(ctx, req.BoxID, runtime.ExecOptions{
 			Command: []string{"tar", "-cf", "-", "-C", workdir, sub},
