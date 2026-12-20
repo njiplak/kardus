@@ -123,8 +123,9 @@ type HostPolicy struct {
 	AllowedRegistries []string `yaml:"allowed_registries,omitempty"`
 }
 
-type TemplateSpec struct {
-	Extends     *string                `yaml:"extends,omitempty"`
+// WorkloadSpec holds the fields that templates and boxes share (docs/03-config-kardus-yml.md section 6).
+// Plain list fields are pointers so an explicit empty list ([]) is different from an omitted field.
+type WorkloadSpec struct {
 	Image       *string                `yaml:"image,omitempty"`
 	Shell       *string                `yaml:"shell,omitempty"`
 	Workdir     *string                `yaml:"workdir,omitempty"`
@@ -141,33 +142,22 @@ type TemplateSpec struct {
 	Sync        *SyncSpec              `yaml:"sync,omitempty"`
 	Env         []string               `yaml:"env,omitempty"`
 	EnvUnset    []string               `yaml:"env_unset,omitempty"`
-	OnCreate    []string               `yaml:"on_create,omitempty"`
+	OnCreate    *[]string              `yaml:"on_create,omitempty"`
 }
 
+// TemplateSpec is a reusable box blueprint that can extend one parent template.
+type TemplateSpec struct {
+	Extends      *string `yaml:"extends,omitempty"`
+	WorkloadSpec `yaml:",inline"`
+}
+
+// BoxSpec is one named box. Host and EnvFile are personal fields that project manifests cannot set.
 type BoxSpec struct {
-	Template    *string                `yaml:"template,omitempty"`
-	Image       *string                `yaml:"image,omitempty"`
-	Shell       *string                `yaml:"shell,omitempty"`
-	Workdir     *string                `yaml:"workdir,omitempty"`
-	Host        *string                `yaml:"host,omitempty"`
-	Need        []string               `yaml:"need,omitempty"`
-	NeedSet     bool                   `yaml:"-"`
-	CPUs        *float64               `yaml:"cpus,omitempty"`
-	Memory      *string                `yaml:"memory,omitempty"`
-	PIDsLimit   *int64                 `yaml:"pids_limit,omitempty"`
-	GPUs        *GPURequest            `yaml:"gpus,omitempty"`
-	ShmSize     *string                `yaml:"shm_size,omitempty"`
-	IdleTimeout *DurationString        `yaml:"idle_timeout,omitempty"`
-	Ports       []int                  `yaml:"ports,omitempty"`
-	PortsUnset  []int                  `yaml:"ports_unset,omitempty"`
-	Services    map[string]ServiceSpec `yaml:"services,omitempty"`
-	Network     *NetworkSpec           `yaml:"network,omitempty"`
-	Sync        *SyncSpec              `yaml:"sync,omitempty"`
-	Env         []string               `yaml:"env,omitempty"`
-	EnvUnset    []string               `yaml:"env_unset,omitempty"`
-	EnvFile     *string                `yaml:"env_file,omitempty"`
-	OnCreate    []string               `yaml:"on_create,omitempty"`
-	OnCreateSet bool                   `yaml:"-"`
+	Template     *string   `yaml:"template,omitempty"`
+	Host         *string   `yaml:"host,omitempty"`
+	Need         *[]string `yaml:"need,omitempty"`
+	EnvFile      *string   `yaml:"env_file,omitempty"`
+	WorkloadSpec `yaml:",inline"`
 }
 
 type ServiceSpec struct {
@@ -186,8 +176,7 @@ type NetworkSpec struct {
 }
 
 type SyncSpec struct {
-	Mode         *string  `yaml:"mode,omitempty"`
-	BranchPrefix *string  `yaml:"branch_prefix,omitempty"`
-	Exclude      []string `yaml:"exclude,omitempty"`
-	ExcludeSet   bool     `yaml:"-"`
+	Mode         *string   `yaml:"mode,omitempty"`
+	BranchPrefix *string   `yaml:"branch_prefix,omitempty"`
+	Exclude      *[]string `yaml:"exclude,omitempty"`
 }

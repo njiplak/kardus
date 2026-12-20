@@ -28,8 +28,9 @@ func Default() (Paths, error) {
 // Resolve builds Paths deterministically from a home directory and env lookup function.
 func Resolve(homeDir string, getenv func(string) string) Paths {
 	pick := func(envKey string, fallbackParts ...string) string {
+		// The XDG Base Directory spec says relative paths are invalid and must be ignored.
 		if getenv != nil {
-			if v := getenv(envKey); v != "" {
+			if v := getenv(envKey); v != "" && filepath.IsAbs(v) {
 				return filepath.Clean(v)
 			}
 		}

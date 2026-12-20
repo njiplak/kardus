@@ -17,6 +17,7 @@ Kardus does not need microVMs or nested virtualization.
 | [02-security-and-os-portability.md](02-security-and-os-portability.md) | Trust levels, asset order, non-root privilege separation, egress control, secret handling, and host portability. |
 | [03-config-kardus-yml.md](03-config-kardus-yml.md) | Global and project `kardus.yml` schemas, merge rules, MCP limits, and untrusted repository safeguards. |
 | [04-cli-and-host-protocol.md](04-cli-and-host-protocol.md) | CLI commands, operational procedures, JSON-RPC host protocol, image contract, and exit codes. |
+| [RELEASING.md](RELEASING.md) | Signing key setup, the tag-based release workflow, and reproducible build checks. |
 
 ## 3. Writing Standard (ASD-STE100)
 

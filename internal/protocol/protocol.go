@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"regexp"
 
 	"ilzam.dev/kardus/internal/spec"
 )
@@ -14,19 +15,22 @@ const BannerLine = "KARDUS-AGENT 1"
 
 // JSON-RPC 2.0 wire method names (docs/04-cli-and-host-protocol.md section 4.2).
 const (
-	MethodAgentHello  = "agent.hello"
-	MethodHostInfo    = "host.info"
-	MethodHostStats   = "host.stats"
-	MethodBoxList     = "box.list"
-	MethodBoxCreate   = "box.create"
-	MethodBoxEnvWrite = "box.env.write"
-	MethodBoxStart    = "box.start"
-	MethodBoxStop     = "box.stop"
-	MethodBoxRemove   = "box.remove"
-	MethodBoxInspect  = "box.inspect"
-	MethodBoxSnapshot = "box.snapshot"
-	MethodBoxRollback = "box.rollback"
-	MethodBoxClone    = "box.clone"
+	MethodAgentHello      = "agent.hello"
+	MethodHostInfo        = "host.info"
+	MethodHostStats       = "host.stats"
+	MethodHostPrewarm     = "host.prewarm"
+	MethodBoxList         = "box.list"
+	MethodBoxCreate       = "box.create"
+	MethodBoxEnvWrite     = "box.env.write"
+	MethodBoxStart        = "box.start"
+	MethodBoxStop         = "box.stop"
+	MethodBoxRemove       = "box.remove"
+	MethodBoxInspect      = "box.inspect"
+	MethodBoxStateUpdate  = "box.state.update"
+	MethodBoxSnapshot     = "box.snapshot"
+	MethodBoxSnapshotList = "box.snapshot.list"
+	MethodBoxRollback     = "box.rollback"
+	MethodBoxClone        = "box.clone"
 )
 
 // ExecKind identifies the sub-operation executed by "kardus agent exec --req <base64url>".
@@ -36,6 +40,17 @@ const (
 	ExecKindGit   = "git"
 	ExecKindTar   = "tar"
 )
+
+// boxIDPattern matches the opaque container name derived by spec.ContainerName.
+var boxIDPattern = regexp.MustCompile(`^kardus-[0-9a-f]{12}$`)
+
+// ValidateBoxID checks that id is an opaque Kardus container name (kardus-<12 hex>).
+func ValidateBoxID(id string) error {
+	if !boxIDPattern.MatchString(id) {
+		return spec.UsageError(fmt.Sprintf("invalid box id %q: must match kardus-<12 hex>", id), nil)
+	}
+	return nil
+}
 
 // ExecRequest is encoded as JSON then base64url so remote login shells see zero metacharacters.
 type ExecRequest struct {

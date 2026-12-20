@@ -23,6 +23,9 @@ type Error struct {
 	Category string `json:"category"`
 	Message  string `json:"message"`
 	Err      error  `json:"-"`
+	// Silent suppresses the CLI error line, for example when kardus run passes
+	// through the exact exit code of a remote command that already printed its output.
+	Silent bool `json:"-"`
 }
 
 func (e *Error) Error() string {

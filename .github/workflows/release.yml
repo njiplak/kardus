@@ -1,0 +1,51 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Write minisign secret key
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          KARDUS_MINISIGN_PUBLIC_KEY: ${{ vars.KARDUS_MINISIGN_PUBLIC_KEY }}
+        run: |
+          test -n "$MINISIGN_SECRET_KEY" || { echo "MINISIGN_SECRET_KEY secret is not set" >&2; exit 1; }
+          test -n "$KARDUS_MINISIGN_PUBLIC_KEY" || { echo "KARDUS_MINISIGN_PUBLIC_KEY variable is not set" >&2; exit 1; }
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.20.6
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MINISIGN_SECRET_KEY_FILE: ${{ runner.temp }}/minisign.key
+          KARDUS_MINISIGN_PUBLIC_KEY: ${{ vars.KARDUS_MINISIGN_PUBLIC_KEY }}
+          KARDUS_RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download
+      - name: Verify every signature
+        env:
+          KARDUS_MINISIGN_PUBLIC_KEY: ${{ vars.KARDUS_MINISIGN_PUBLIC_KEY }}
+        run: |
+          for sig in dist/*.minisig; do
+            minisign -V -P "$KARDUS_MINISIGN_PUBLIC_KEY" -m "${sig%.minisig}" -x "$sig"
+          done
+      - name: Remove minisign secret key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/minisign.key"

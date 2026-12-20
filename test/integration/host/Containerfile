@@ -1,0 +1,22 @@
+# Disposable Kardus test host: sshd + rootless Podman >= 4.9 for a non-root user, with a
+# noisy ~/.bashrc so integration tests cover banner framing (docs/04 section 4.1).
+# Build and start it with test/integration/host/run.sh. Never expose it beyond 127.0.0.1.
+FROM registry.fedoraproject.org/fedora:41
+
+RUN dnf -y install podman passt openssh-server shadow-utils procps-ng nftables fuse-overlayfs coreutils \
+    && dnf clean all
+
+RUN useradd --create-home --uid 1000 kardus \
+    && echo 'kardus:100000:655360' > /etc/subuid \
+    && echo 'kardus:100000:655360' > /etc/subgid \
+    && install -d -m 0700 -o kardus -g kardus /home/kardus/.ssh
+
+# Login shell noise on stdout for every SSH command, one line with and one without a newline.
+RUN printf '%s\n' 'echo "Welcome to the noisy kardus test host"' 'printf "fortune cookie without newline "' \
+    >> /home/kardus/.bashrc
+
+RUN ssh-keygen -A \
+    && sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+
+EXPOSE 22
+CMD ["/usr/sbin/sshd", "-D", "-e"]

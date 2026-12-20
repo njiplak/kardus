@@ -158,6 +158,8 @@ func ReadGitOriginURL(repoDir string) (string, bool) {
 			}
 		}
 	}
+	// A read error leaves the origin URL unknown, so the caller falls back to the repository path.
+	_ = sc.Err()
 	return "", false
 }
 

@@ -21,9 +21,10 @@ kardus.local.yml
 minisign.key
 *.key
 
-# OS and editor artifacts
+# OS, editor, and local agent worktree artifacts
 .DS_Store
 .idea/
 .vscode/
+.claude/
 *.swp
 *~

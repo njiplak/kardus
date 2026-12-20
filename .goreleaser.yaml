@@ -1,0 +1,87 @@
+# GoReleaser configuration for reproducible, minisign-signed Kardus releases.
+# Release flow and key setup: docs/RELEASING.md.
+version: 2
+project_name: kardus
+
+before:
+  hooks:
+    - go mod tidy -diff
+    - go test ./...
+
+# Every build is static (CGO_ENABLED=0), path-independent (-trimpath), and stamped with the
+# commit time instead of the build time, so the same tag always yields the same bytes.
+builds:
+  - &default-build
+    id: kardus
+    main: ./cmd/kardus
+    binary: kardus
+    env: [CGO_ENABLED=0]
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w
+      - -X ilzam.dev/kardus/internal/version.Version={{ .Version }}
+      - -X ilzam.dev/kardus/internal/version.Commit={{ .FullCommit }}
+      # The public key the CLI uses to check host agent binaries before upload (docs/04 section 3.1).
+      - -X ilzam.dev/kardus/internal/version.MinisignPublicKey={{ envOrDefault "KARDUS_MINISIGN_PUBLIC_KEY" "" }}
+      # Where the CLI downloads kardus-linux-<arch> and its .minisig: <base>/v<version>/<asset>.
+      - -X ilzam.dev/kardus/internal/version.ReleaseBaseURL={{ envOrDefault "KARDUS_RELEASE_BASE_URL" "" }}
+  # Raw Linux host agent binaries for versioned push-bootstrap (docs/01 section 5.1).
+  - <<: *default-build
+    id: kardus-agent
+    goos: [linux]
+  - <<: *default-build
+    id: kardus-mcp
+    main: ./cmd/kardus-mcp
+    binary: kardus-mcp
+
+archives:
+  - id: cli
+    ids: [kardus, kardus-mcp]
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - docs/*.md
+      - schemas/*.json
+  # The asset name must match bootstrap.AssetName ("kardus-linux-<arch>").
+  - id: agent
+    ids: [kardus-agent]
+    formats: [binary]
+    name_template: "kardus-{{ .Os }}-{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+# minisign signs every archive, agent binary, and the checksum file. The secret key has no
+# password (minisign -G -W) and lives only in the MINISIGN_SECRET_KEY repository secret.
+signs:
+  - id: minisign
+    cmd: minisign
+    artifacts: all
+    signature: "${artifact}.minisig"
+    args:
+      - -S
+      - -s
+      - "{{ .Env.MINISIGN_SECRET_KEY_FILE }}"
+      - -m
+      - "${artifact}"
+      - -x
+      - "${signature}"
+      - -t
+      - "kardus {{ .Version }} {{ .ArtifactName }}"
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+
+release:
+  prerelease: auto

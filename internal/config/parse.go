@@ -11,6 +11,7 @@ import (
 
 // Forbidden privilege-escalation keys rejected with ExitPolicyTrust (code 3)
 // in project and local manifests (docs/03-config-kardus-yml.md section 7).
+// These keys are not schema fields, so the field registry cannot express them.
 var forbiddenPrivilegeKeys = map[string]struct{}{
 	"privileged":   {},
 	"cap_add":      {},
@@ -27,13 +28,6 @@ var forbiddenPrivilegeKeys = map[string]struct{}{
 	"userns_mode":  {},
 	"security_opt": {},
 	"devices":      {},
-}
-
-var forbiddenProjectRootKeys = map[string]struct{}{
-	"owner":    {},
-	"hosts":    {},
-	"defaults": {},
-	"mcp":      {},
 }
 
 // ParseGlobalManifest parses and validates ~/.config/kardus/kardus.yml.
@@ -57,35 +51,13 @@ func ParseGlobalManifest(data []byte) (*GlobalManifest, error) {
 	if err := validateMCPConfig(m.MCP); err != nil {
 		return nil, err
 	}
-	for hostName, hc := range m.Hosts {
-		if err := spec.ValidateName("host", hostName); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(hc.SSH) == "" {
-			return nil, spec.UsageError(fmt.Sprintf("hosts.%s.ssh must not be empty", hostName), nil)
-		}
-		if hc.Runtime != "" && hc.Runtime != "podman" && hc.Runtime != "incus" && hc.Runtime != "docker" {
-			return nil, spec.UsageError(fmt.Sprintf("hosts.%s.runtime %q is unsupported", hostName, hc.Runtime), nil)
-		}
-		if err := validateHostPolicy(hostName, hc.Policy); err != nil {
+	for _, hostName := range sortedKeys(m.Hosts) {
+		if err := validateHost(hostName, m.Hosts[hostName]); err != nil {
 			return nil, err
 		}
 	}
-	for tmplName, tmpl := range m.Templates {
-		if err := spec.ValidateName("template", tmplName); err != nil {
-			return nil, err
-		}
-		if err := validateServices(fmt.Sprintf("templates.%s", tmplName), tmpl.Services); err != nil {
-			return nil, err
-		}
-	}
-	for boxName, box := range m.Boxes {
-		if err := spec.ValidateName("box", boxName); err != nil {
-			return nil, err
-		}
-		if err := validateServices(fmt.Sprintf("boxes.%s", boxName), box.Services); err != nil {
-			return nil, err
-		}
+	if err := validateWorkloads(m.Templates, m.Boxes); err != nil {
+		return nil, err
 	}
 	return &m, nil
 }
@@ -101,7 +73,10 @@ func ParseProjectManifest(data []byte) (*ProjectManifest, error) {
 	if err := yaml.Load(data, &doc); err != nil {
 		return nil, spec.UsageError("invalid project manifest YAML", err)
 	}
-	if err := auditProjectAST(&doc); err != nil {
+	if err := rejectYAMLIndirection(&doc); err != nil {
+		return nil, err
+	}
+	if err := auditManifestAST(&doc, sourceProject); err != nil {
 		return nil, err
 	}
 
@@ -112,23 +87,13 @@ func ParseProjectManifest(data []byte) (*ProjectManifest, error) {
 	if err := validateVersion("project manifest", m.Version); err != nil {
 		return nil, err
 	}
-	markPresenceFromAST(&doc, m.Boxes)
-
-	for tmplName, tmpl := range m.Templates {
-		if err := spec.ValidateName("template", tmplName); err != nil {
-			return nil, err
-		}
-		if err := validateServices(fmt.Sprintf("templates.%s", tmplName), tmpl.Services); err != nil {
+	if m.Project != "" {
+		if err := spec.ValidateName("project", m.Project); err != nil {
 			return nil, err
 		}
 	}
-	for boxName, box := range m.Boxes {
-		if err := spec.ValidateName("box", boxName); err != nil {
-			return nil, err
-		}
-		if err := validateServices(fmt.Sprintf("boxes.%s", boxName), box.Services); err != nil {
-			return nil, err
-		}
+	if err := validateWorkloads(m.Templates, m.Boxes); err != nil {
+		return nil, err
 	}
 	return &m, nil
 }
@@ -144,7 +109,7 @@ func ParseLocalManifest(data []byte) (*LocalManifest, error) {
 	if err := yaml.Load(data, &doc); err != nil {
 		return nil, spec.UsageError("invalid local manifest YAML", err)
 	}
-	if err := auditLocalAST(&doc); err != nil {
+	if err := auditManifestAST(&doc, sourceLocal); err != nil {
 		return nil, err
 	}
 
@@ -155,23 +120,8 @@ func ParseLocalManifest(data []byte) (*LocalManifest, error) {
 	if err := validateVersion("local manifest", m.Version); err != nil {
 		return nil, err
 	}
-	markPresenceFromAST(&doc, m.Boxes)
-
-	for tmplName, tmpl := range m.Templates {
-		if err := spec.ValidateName("template", tmplName); err != nil {
-			return nil, err
-		}
-		if err := validateServices(fmt.Sprintf("templates.%s", tmplName), tmpl.Services); err != nil {
-			return nil, err
-		}
-	}
-	for boxName, box := range m.Boxes {
-		if err := spec.ValidateName("box", boxName); err != nil {
-			return nil, err
-		}
-		if err := validateServices(fmt.Sprintf("boxes.%s", boxName), box.Services); err != nil {
-			return nil, err
-		}
+	if err := validateWorkloads(m.Templates, m.Boxes); err != nil {
+		return nil, err
 	}
 	return &m, nil
 }
@@ -192,12 +142,44 @@ func validateMCPConfig(mcp MCPConfig) error {
 			return spec.UsageError(fmt.Sprintf("unknown mcp.allowed_actions entry %q", action), nil)
 		}
 	}
+	for _, host := range mcp.AllowedHosts {
+		if err := spec.ValidateName("host", host); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
+func validateHost(hostName string, hc HostConfig) error {
+	if err := spec.ValidateName("host", hostName); err != nil {
+		return err
+	}
+	ssh := strings.TrimSpace(hc.SSH)
+	if ssh == "" {
+		return spec.UsageError(fmt.Sprintf("hosts.%s.ssh must not be empty", hostName), nil)
+	}
+	if strings.HasPrefix(ssh, "-") || strings.ContainsAny(ssh, shellUnsafeSSH) {
+		return spec.UsageError(fmt.Sprintf("hosts.%s.ssh %q must be user@host[:port] or an ssh config alias", hostName, hc.SSH), nil)
+	}
+	if hc.Runtime != "" {
+		if err := validateRuntime(fmt.Sprintf("hosts.%s.runtime", hostName), hc.Runtime); err != nil {
+			return err
+		}
+	}
+	for _, tag := range hc.Tags {
+		if err := spec.ValidateTag(tag); err != nil {
+			return err
+		}
+	}
+	return validateHostPolicy(hostName, hc.Policy)
+}
+
+// shellUnsafeSSH lists bytes that never appear in a user@host[:port] target or ssh config alias.
+const shellUnsafeSSH = " \t\r\n\x00;|&$`()<>\\'\"*?"
+
 func validateHostPolicy(hostName string, p HostPolicy) error {
-	if p.MaxCPUs != nil && *p.MaxCPUs <= 0 {
-		return spec.UsageError(fmt.Sprintf("hosts.%s.policy.max_cpus must be positive", hostName), nil)
+	if p.MaxCPUs != nil && !validCPUs(*p.MaxCPUs) {
+		return spec.UsageError(fmt.Sprintf("hosts.%s.policy.max_cpus must be a finite positive number", hostName), nil)
 	}
 	if p.MaxMemory != nil {
 		if _, err := parseRAMBytes(*p.MaxMemory); err != nil {
@@ -210,9 +192,41 @@ func validateHostPolicy(hostName string, p HostPolicy) error {
 	return nil
 }
 
+// validateWorkloads checks names and sidecar rules for the templates and boxes of one manifest.
+func validateWorkloads(templates map[string]TemplateSpec, boxes map[string]BoxSpec) error {
+	for _, name := range sortedKeys(templates) {
+		if err := spec.ValidateName("template", name); err != nil {
+			return err
+		}
+		if ext := templates[name].Extends; ext != nil {
+			if err := spec.ValidateName("template", *ext); err != nil {
+				return err
+			}
+		}
+		if err := validateServices("templates."+name, templates[name].Services); err != nil {
+			return err
+		}
+	}
+	for _, name := range sortedKeys(boxes) {
+		if err := spec.ValidateName("box", name); err != nil {
+			return err
+		}
+		if tmpl := boxes[name].Template; tmpl != nil {
+			if err := spec.ValidateName("template", *tmpl); err != nil {
+				return err
+			}
+		}
+		if err := validateServices("boxes."+name, boxes[name].Services); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateServices enforces Layer 1 sidecar rules: literal KEY=VALUE env only (no bare workstation secrets).
 func validateServices(prefix string, services map[string]ServiceSpec) error {
-	for svcName, svc := range services {
+	for _, svcName := range sortedKeys(services) {
+		svc := services[svcName]
 		if err := spec.ValidateName("service", svcName); err != nil {
 			return err
 		}
@@ -253,7 +267,37 @@ func rootMapping(doc *yaml.Node) *yaml.Node {
 	return nil
 }
 
-func auditProjectAST(doc *yaml.Node) error {
+// rejectYAMLIndirection refuses anchors, aliases, and merge keys in project manifests.
+// They let one mapping inject keys into another, which would hide fields from the
+// key-by-key audit below. Shared manifests gain little from them, so Kardus forbids them.
+func rejectYAMLIndirection(n *yaml.Node) error {
+	if n == nil {
+		return nil
+	}
+	if n.Kind == yaml.AliasNode {
+		return spec.PolicyError(fmt.Sprintf("project manifest cannot use YAML aliases (*%s, line %d)", n.Value, n.Line), nil)
+	}
+	if n.Anchor != "" {
+		return spec.PolicyError(fmt.Sprintf("project manifest cannot use YAML anchors (&%s, line %d)", n.Anchor, n.Line), nil)
+	}
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if key := n.Content[i]; key.ShortTag() == "!!merge" {
+				return spec.PolicyError(fmt.Sprintf("project manifest cannot use YAML merge keys (<<, line %d)", key.Line), nil)
+			}
+		}
+	}
+	for _, child := range n.Content {
+		if err := rejectYAMLIndirection(child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// auditManifestAST walks a project or local manifest key by key and rejects any key that
+// the field registry forbids for that manifest kind, plus container privilege fields.
+func auditManifestAST(doc *yaml.Node, src sourceKind) error {
 	root := rootMapping(doc)
 	if root == nil {
 		return nil
@@ -262,20 +306,14 @@ func auditProjectAST(doc *yaml.Node) error {
 		key := root.Content[i].Value
 		val := root.Content[i+1]
 
-		if _, forbidden := forbiddenProjectRootKeys[key]; forbidden {
-			return spec.PolicyError(fmt.Sprintf("project manifest cannot define global section %q", key), nil)
-		}
 		if _, priv := forbiddenPrivilegeKeys[key]; priv {
-			return spec.PolicyError(fmt.Sprintf("project manifest cannot set privilege escalation field %q", key), nil)
+			return spec.PolicyError(fmt.Sprintf("%s manifest cannot set privilege escalation field %q", src, key), nil)
 		}
-
-		switch key {
-		case "boxes":
-			if err := auditBoxesAST(val, true); err != nil {
-				return err
-			}
-		case "templates":
-			if err := auditTemplatesAST(val, true); err != nil {
+		if scope, known := scopeOf(key, src); known && scope == forbidden {
+			return spec.PolicyError(fmt.Sprintf("%s manifest cannot define %q (%s)", src, key, allowedIn(key)), nil)
+		}
+		if key == "boxes" || key == "templates" {
+			if err := auditNamedWorkloads(key, val, src); err != nil {
 				return err
 			}
 		}
@@ -283,64 +321,20 @@ func auditProjectAST(doc *yaml.Node) error {
 	return nil
 }
 
-func auditLocalAST(doc *yaml.Node) error {
-	root := rootMapping(doc)
-	if root == nil {
+func auditNamedWorkloads(section string, node *yaml.Node, src sourceKind) error {
+	if node == nil || node.Kind != yaml.MappingNode {
 		return nil
 	}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		key := root.Content[i].Value
-		val := root.Content[i+1]
-
-		if _, forbidden := forbiddenProjectRootKeys[key]; forbidden {
-			return spec.PolicyError(fmt.Sprintf("local manifest cannot define global section %q", key), nil)
-		}
-		if _, priv := forbiddenPrivilegeKeys[key]; priv {
-			return spec.PolicyError(fmt.Sprintf("local manifest cannot set privilege escalation field %q", key), nil)
-		}
-		switch key {
-		case "boxes":
-			if err := auditBoxesAST(val, false); err != nil {
-				return err
-			}
-		case "templates":
-			if err := auditTemplatesAST(val, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func auditBoxesAST(boxesNode *yaml.Node, isProject bool) error {
-	if boxesNode == nil || boxesNode.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(boxesNode.Content); i += 2 {
-		boxName := boxesNode.Content[i].Value
-		boxVal := boxesNode.Content[i+1]
-		if err := auditWorkloadMapping(fmt.Sprintf("boxes.%s", boxName), boxVal, isProject); err != nil {
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		prefix := section + "." + node.Content[i].Value
+		if err := auditWorkloadMapping(prefix, node.Content[i+1], src); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func auditTemplatesAST(tmplsNode *yaml.Node, isProject bool) error {
-	if tmplsNode == nil || tmplsNode.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(tmplsNode.Content); i += 2 {
-		tmplName := tmplsNode.Content[i].Value
-		tmplVal := tmplsNode.Content[i+1]
-		if err := auditWorkloadMapping(fmt.Sprintf("templates.%s", tmplName), tmplVal, isProject); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func auditWorkloadMapping(prefix string, m *yaml.Node, isProject bool) error {
+func auditWorkloadMapping(prefix string, m *yaml.Node, src sourceKind) error {
 	if m == nil || m.Kind != yaml.MappingNode {
 		return nil
 	}
@@ -351,28 +345,26 @@ func auditWorkloadMapping(prefix string, m *yaml.Node, isProject bool) error {
 		if _, priv := forbiddenPrivilegeKeys[k]; priv {
 			return spec.PolicyError(fmt.Sprintf("%s cannot set privilege escalation field %q", prefix, k), nil)
 		}
-		if isProject {
-			switch k {
-			case "host":
-				return spec.PolicyError(fmt.Sprintf("project manifest %s cannot pin personal field \"host\" (use \"need\" tags or kardus.local.yml)", prefix), nil)
-			case "env_file":
-				return spec.PolicyError(fmt.Sprintf("project manifest %s cannot set \"env_file\" (allowed only in global config or kardus.local.yml)", prefix), nil)
-			case "network":
-				if err := auditProjectNetworkNode(prefix+".network", v); err != nil {
-					return err
-				}
-			}
+		// Templates are box blueprints, so the box field rules apply to their keys too.
+		path := boxPathPrefix + k
+		if scope, known := scopeOf(path, src); known && scope == forbidden {
+			return spec.PolicyError(fmt.Sprintf("%s manifest %s cannot set %q (%s)", src, prefix, k, allowedIn(path)), nil)
 		}
-		if k == "services" && v.Kind == yaml.MappingNode {
+		switch {
+		case v.Kind != yaml.MappingNode:
+		case k == "network":
+			if err := auditTrueOnlyKeys(prefix+".network", path, v, src); err != nil {
+				return err
+			}
+		case k == "services":
 			for j := 0; j+1 < len(v.Content); j += 2 {
-				svcName := v.Content[j].Value
-				svcVal := v.Content[j+1]
-				if svcVal.Kind == yaml.MappingNode {
-					for s := 0; s+1 < len(svcVal.Content); s += 2 {
-						sk := svcVal.Content[s].Value
-						if _, priv := forbiddenPrivilegeKeys[sk]; priv {
-							return spec.PolicyError(fmt.Sprintf("%s.services.%s cannot set privilege escalation field %q", prefix, svcName, sk), nil)
-						}
+				svcName, svcVal := v.Content[j].Value, v.Content[j+1]
+				if svcVal.Kind != yaml.MappingNode {
+					continue
+				}
+				for s := 0; s+1 < len(svcVal.Content); s += 2 {
+					if _, priv := forbiddenPrivilegeKeys[svcVal.Content[s].Value]; priv {
+						return spec.PolicyError(fmt.Sprintf("%s.services.%s cannot set privilege escalation field %q", prefix, svcName, svcVal.Content[s].Value), nil)
 					}
 				}
 			}
@@ -381,64 +373,31 @@ func auditWorkloadMapping(prefix string, m *yaml.Node, isProject bool) error {
 	return nil
 }
 
-func auditProjectNetworkNode(prefix string, netNode *yaml.Node) error {
-	if netNode == nil || netNode.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(netNode.Content); i += 2 {
-		k := netNode.Content[i].Value
-		v := netNode.Content[i+1]
-		if k == "block_metadata" || k == "block_private" {
-			var b bool
-			if err := v.Decode(&b); err == nil && !b {
-				return spec.PolicyError(fmt.Sprintf("project manifest cannot disable %s.%s", prefix, k), nil)
-			}
-		}
-	}
-	return nil
-}
-
-// markPresenceFromAST records whether explicit empty list fields (need, on_create, sync.exclude)
-// were written in YAML so plain-list replacement distinguishes omitted from explicitly empty [].
-func markPresenceFromAST(doc *yaml.Node, boxes map[string]BoxSpec) {
-	root := rootMapping(doc)
-	if root == nil || len(boxes) == 0 {
-		return
-	}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Value != "boxes" {
+// auditTrueOnlyKeys rejects false values for registry fields marked trueOnly for this manifest kind.
+func auditTrueOnlyKeys(prefix, path string, m *yaml.Node, src sourceKind) error {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		k, v := m.Content[i].Value, m.Content[i+1]
+		if scope, _ := scopeOf(path+"."+k, src); scope != trueOnly {
 			continue
 		}
-		boxesNode := root.Content[i+1]
-		if boxesNode.Kind != yaml.MappingNode {
-			return
-		}
-		for j := 0; j+1 < len(boxesNode.Content); j += 2 {
-			boxName := boxesNode.Content[j].Value
-			boxNode := boxesNode.Content[j+1]
-			box, ok := boxes[boxName]
-			if !ok || boxNode.Kind != yaml.MappingNode {
-				continue
-			}
-			for k := 0; k+1 < len(boxNode.Content); k += 2 {
-				field := boxNode.Content[k].Value
-				val := boxNode.Content[k+1]
-				switch field {
-				case "need":
-					box.NeedSet = true
-				case "on_create":
-					box.OnCreateSet = true
-				case "sync":
-					if box.Sync != nil && val.Kind == yaml.MappingNode {
-						for s := 0; s+1 < len(val.Content); s += 2 {
-							if val.Content[s].Value == "exclude" {
-								box.Sync.ExcludeSet = true
-							}
-						}
-					}
-				}
-			}
-			boxes[boxName] = box
+		var b bool
+		if err := v.Decode(&b); err == nil && !b {
+			return spec.PolicyError(fmt.Sprintf("%s manifest cannot disable %s.%s", src, prefix, k), nil)
 		}
 	}
+	return nil
+}
+
+// allowedIn names the manifest kinds that may set path, for error messages.
+func allowedIn(path string) string {
+	var kinds []string
+	for _, src := range []sourceKind{sourceGlobal, sourceProject, sourceLocal} {
+		if scope, _ := scopeOf(path, src); scope != forbidden {
+			kinds = append(kinds, src.String())
+		}
+	}
+	if len(kinds) == 0 {
+		return "not allowed in any manifest"
+	}
+	return "allowed only in the " + strings.Join(kinds, " or ") + " manifest"
 }

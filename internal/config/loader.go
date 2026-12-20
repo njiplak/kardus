@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -176,6 +177,7 @@ func (lc *LoadedConfig) ResolveBox(name string, forceGlobal bool, cli CLIOverrid
 			return nil, err
 		}
 	}
+	b.snapshotSidecarDefaults()
 
 	// Determine effective template name for this box (highest precedence wins, default "base" if defined).
 	tmplName := lc.resolveTemplateName(scope, boxName)
@@ -213,27 +215,23 @@ func (lc *LoadedConfig) ResolveBox(name string, forceGlobal bool, cli CLIOverrid
 	// Precedence 2: workstation environment variables (KARDUS_HOST).
 	if lc.getenv != nil {
 		if envHost := lc.getenv("KARDUS_HOST"); envHost != "" {
-			b.host = envHost
+			if err := setField(b, "host", layer{src: sourceEnv, via: "KARDUS_HOST"}, &envHost, &b.host); err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	// Precedence 1: CLI flags.
-	if cli.Host != "" {
-		b.host = cli.Host
-	}
-	if cli.CPUs != nil {
-		b.cpus = *cli.CPUs
-	}
-	if cli.Memory != "" {
-		b.memory = cli.Memory
-	}
-	if cli.Image != "" {
-		b.image = cli.Image
-	}
-	if len(cli.Env) > 0 {
-		if err := b.applyEnv(cli.Env, nil, sourceCLI); err != nil {
-			return nil, err
-		}
+	cliLayer := layer{src: sourceCLI, via: "flag"}
+	err = firstErr(
+		setField(b, "host", cliLayer, nonEmpty(cli.Host), &b.host),
+		setField(b, "cpus", cliLayer, cli.CPUs, &b.cpus),
+		setField(b, "memory", cliLayer, nonEmpty(cli.Memory), &b.memory),
+		setField(b, "image", cliLayer, nonEmpty(cli.Image), &b.image),
+		b.applyEnv(cli.Env, nil, cliLayer),
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	return lc.finalizeBox(b, scope, boxName)
@@ -381,7 +379,7 @@ func (lc *LoadedConfig) applyTemplateChain(b *boxBuilder, name string, includePr
 
 	if lc.Global != nil {
 		if t, ok := lc.Global.Templates[name]; ok {
-			if err := b.applyTemplate(t, sourceGlobal); err != nil {
+			if err := b.applyTemplate(name, t, sourceGlobal); err != nil {
 				return err
 			}
 		}
@@ -389,14 +387,14 @@ func (lc *LoadedConfig) applyTemplateChain(b *boxBuilder, name string, includePr
 	if includeProject {
 		if lc.Project != nil {
 			if t, ok := lc.Project.Templates[name]; ok {
-				if err := b.applyTemplate(t, sourceProject); err != nil {
+				if err := b.applyTemplate(name, t, sourceProject); err != nil {
 					return err
 				}
 			}
 		}
 		if lc.Local != nil {
 			if t, ok := lc.Local.Templates[name]; ok {
-				if err := b.applyTemplate(t, sourceLocal); err != nil {
+				if err := b.applyTemplate(name, t, sourceLocal); err != nil {
 					return err
 				}
 			}
@@ -406,15 +404,12 @@ func (lc *LoadedConfig) applyTemplateChain(b *boxBuilder, name string, includePr
 }
 
 func (lc *LoadedConfig) finalizeBox(b *boxBuilder, scope, boxName string) (*ResolvedBox, error) {
-	if b.image == "" {
-		return nil, spec.UsageError(fmt.Sprintf("box %q has no image configured", boxName), nil)
+	if err := b.validate(boxName); err != nil {
+		return nil, err
 	}
 	imgDomain, imgNorm, err := spec.ValidateImageRef(b.image)
 	if err != nil {
 		return nil, err
-	}
-	if b.cpus <= 0 {
-		return nil, spec.UsageError(fmt.Sprintf("box %q cpus must be positive", boxName), nil)
 	}
 	memBytes, err := parseRAMBytes(b.memory)
 	if err != nil {
@@ -424,15 +419,9 @@ func (lc *LoadedConfig) finalizeBox(b *boxBuilder, scope, boxName string) (*Reso
 	if err != nil {
 		return nil, err
 	}
-	if b.pidsLimit <= 0 {
-		return nil, spec.UsageError(fmt.Sprintf("box %q pids_limit must be positive", boxName), nil)
-	}
 	idleDur, err := b.idleTimeout.Duration()
 	if err != nil {
 		return nil, spec.UsageError(fmt.Sprintf("box %q idle_timeout", boxName), err)
-	}
-	if b.syncMode != "git" && b.syncMode != "manual" && b.syncMode != "push-on-up" {
-		return nil, spec.UsageError(fmt.Sprintf("box %q invalid sync.mode %q", boxName, b.syncMode), nil)
 	}
 
 	ports := make([]int, 0, len(b.ports))
@@ -441,69 +430,11 @@ func (lc *LoadedConfig) finalizeBox(b *boxBuilder, scope, boxName string) (*Reso
 	}
 	slices.Sort(ports)
 
-	allow := make([]string, 0, len(b.allowSet))
-	for d := range b.allowSet {
-		allow = append(allow, d)
-	}
-	slices.Sort(allow)
+	allow := sortedKeys(b.allowSet)
 
-	resolvedServices := make(map[string]ResolvedService, len(b.services))
-	hashServices := make(map[string]spec.ServiceHashInput, len(b.services))
-	for svcName, svc := range b.services {
-		if svc.Image == nil || *svc.Image == "" {
-			return nil, spec.UsageError(fmt.Sprintf("box %q service %q has no image", boxName, svcName), nil)
-		}
-		sDomain, sNorm, err := spec.ValidateImageRef(*svc.Image)
-		if err != nil {
-			return nil, err
-		}
-		var sCPUs float64
-		if svc.CPUs != nil {
-			sCPUs = *svc.CPUs
-		}
-		var sMemStr string
-		var sMemBytes int64
-		if svc.Memory != nil && *svc.Memory != "" {
-			sMemStr = *svc.Memory
-			sMemBytes, err = parseRAMBytes(sMemStr)
-			if err != nil {
-				return nil, err
-			}
-		}
-		var sPIDs int64
-		if svc.PIDsLimit != nil {
-			sPIDs = *svc.PIDsLimit
-		}
-		sEnv := make([]EnvBinding, 0, len(svc.Env))
-		sEnvHash := make([]string, 0, len(svc.Env))
-		for _, raw := range svc.Env {
-			k, v, hasVal, err := spec.ParseEnvEntry(raw)
-			if err != nil {
-				return nil, err
-			}
-			if !hasVal {
-				return nil, spec.PolicyError(fmt.Sprintf("service %q env %q must be literal KEY=VALUE", svcName, raw), nil)
-			}
-			sEnv = append(sEnv, EnvBinding{Key: k, Value: v, HasValue: true})
-			sEnvHash = append(sEnvHash, k+"="+v)
-		}
-		resolvedServices[svcName] = ResolvedService{
-			Name:        svcName,
-			Image:       sNorm,
-			ImageDomain: sDomain,
-			CPUs:        sCPUs,
-			Memory:      sMemStr,
-			MemoryBytes: sMemBytes,
-			PIDsLimit:   sPIDs,
-			Env:         sEnv,
-		}
-		hashServices[svcName] = spec.ServiceHashInput{
-			Image:       sNorm,
-			CPUs:        sCPUs,
-			MemoryBytes: sMemBytes,
-			PIDsLimit:   sPIDs,
-			Env:         sEnvHash,
-		}
+	resolvedServices, hashServices, err := b.resolveServices(boxName)
+	if err != nil {
+		return nil, err
 	}
 
 	envList := make([]EnvBinding, 0, len(b.envMap))
@@ -522,7 +453,7 @@ func (lc *LoadedConfig) finalizeBox(b *boxBuilder, scope, boxName string) (*Reso
 		if lc.Project != nil && lc.Project.Project != "" {
 			projName = lc.Project.Project
 		} else if lc.ProjectDir != "" {
-			projName = filepath.Base(lc.ProjectDir)
+			projName = spec.SanitizeName(filepath.Base(lc.ProjectDir), "workspace")
 		}
 	}
 
@@ -531,26 +462,26 @@ func (lc *LoadedConfig) finalizeBox(b *boxBuilder, scope, boxName string) (*Reso
 		owner = lc.Global.Owner
 	}
 
-	trustEnv := make([]string, 0, len(b.projectBareEnv))
-	for k := range b.projectBareEnv {
-		if binding, ok := b.envMap[k]; ok && !binding.HasValue {
+	// Trust covers bare env names and network.allow entries whose final origin is the project manifest.
+	trustEnv := make([]string, 0)
+	for _, k := range sortedKeys(b.envMap) {
+		if !b.envMap[k].HasValue && b.origins["env."+k].Source == sourceProject.String() {
 			trustEnv = append(trustEnv, k)
 		}
 	}
-	slices.Sort(trustEnv)
-
-	trustAllow := make([]string, 0, len(b.projectAllow))
-	for d := range b.projectAllow {
-		trustAllow = append(trustAllow, d)
+	trustAllow := make([]string, 0)
+	for _, d := range allow {
+		if b.origins["network.allow."+d].Source == sourceProject.String() {
+			trustAllow = append(trustAllow, d)
+		}
 	}
-	slices.Sort(trustAllow)
 
 	specHash, err := spec.ComputeSpecHash(spec.SpecHashInput{
 		Image:        imgNorm,
 		CPUs:         b.cpus,
 		MemoryBytes:  memBytes,
 		PIDsLimit:    b.pidsLimit,
-		GPUs:         b.gpus,
+		GPUs:         string(b.gpus),
 		ShmSizeBytes: shmBytes,
 		Ports:        ports,
 		Network: spec.NetworkHashInput{
@@ -585,7 +516,7 @@ func (lc *LoadedConfig) finalizeBox(b *boxBuilder, scope, boxName string) (*Reso
 		Memory:       b.memory,
 		MemoryBytes:  memBytes,
 		PIDsLimit:    b.pidsLimit,
-		GPUs:         b.gpus,
+		GPUs:         string(b.gpus),
 		ShmSize:      b.shmSize,
 		ShmSizeBytes: shmBytes,
 		IdleTimeout:  idleDur,
@@ -611,7 +542,15 @@ func (lc *LoadedConfig) finalizeBox(b *boxBuilder, scope, boxName string) (*Reso
 			NetworkAllow: trustAllow,
 		},
 		SpecHash: specHash,
+		Origins:  maps.Clone(b.origins),
 	}, nil
+}
+
+func nonEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 func mapHas[K comparable, V any](m map[K]V, k K) bool {

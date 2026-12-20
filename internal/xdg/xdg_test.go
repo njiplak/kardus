@@ -50,3 +50,15 @@ func TestResolveHonorsXDGEnv(t *testing.T) {
 		t.Fatalf("HostAgentBinary() = %q, want %q", got, want)
 	}
 }
+
+func TestResolveIgnoresRelativeXDGEnv(t *testing.T) {
+	p := Resolve("/Users/ilzam", func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			return "relative/cfg"
+		}
+		return ""
+	})
+	if got, want := p.GlobalConfigFile(), filepath.Join("/Users/ilzam", ".config", "kardus", "kardus.yml"); got != want {
+		t.Fatalf("GlobalConfigFile() = %q, want %q (relative XDG_CONFIG_HOME must be ignored)", got, want)
+	}
+}

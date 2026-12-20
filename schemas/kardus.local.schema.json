@@ -1,0 +1,444 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Schema for the Kardus local manifest (docs/03-config-kardus-yml.md). Generated from the Go config types.",
+  "properties": {
+    "boxes": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "cpus": {
+            "description": "CPU cores requested (total box + sidecars must not exceed host.policy.max_cpus). Default: 2.",
+            "exclusiveMinimum": 0,
+            "type": "number"
+          },
+          "env": {
+            "description": "KEY=VALUE literals or bare KEY names written to /run/kardus/env (tmpfs). Default: [].",
+            "items": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(=[^\\n\\x00]*)?$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "env_file": {
+            "description": "Local path to a .env file loaded at runtime (global or kardus.local.yml only).",
+            "type": "string"
+          },
+          "env_unset": {
+            "description": "Inherited template env keys to remove from this box. Default: [].",
+            "items": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "gpus": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^(all|[0-9]+)$",
+                "type": "string"
+              }
+            ],
+            "description": "GPU devices passed with CDI (--device nvidia.com/gpu=...). Needs policy.allow_gpu: true. Default: 0."
+          },
+          "host": {
+            "description": "Personal host name from global hosts. Forbidden in shared ./kardus.yml.",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "type": "string"
+          },
+          "idle_timeout": {
+            "anyOf": [
+              {
+                "const": 0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                "type": "string"
+              }
+            ],
+            "description": "Layer 2 opt-in idle reaper timeout (0 keeps the box running). Stored in host state file only. Default: 0."
+          },
+          "image": {
+            "description": "OCI image reference (resolved to a digest at creation and checked against allowed_registries).",
+            "type": "string"
+          },
+          "memory": {
+            "description": "Memory limit requested (total box + sidecars must not exceed host.policy.max_memory). Default: 4g.",
+            "type": "string"
+          },
+          "need": {
+            "description": "Needed host tags, such as [gpu] or [high-ram, arch:amd64]. Default: [].",
+            "items": {
+              "pattern": "^[a-z0-9][a-z0-9:._-]{0,62}$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "network": {
+            "additionalProperties": false,
+            "properties": {
+              "allow": {
+                "description": "Approved host:port egress destinations (DNS name or IP address, no wildcards or CIDR ranges) for restricted mode (project additions need trust approval). Default: [].",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "block_metadata": {
+                "description": "Blocks cloud metadata addresses (169.254.169.254, fd00:ec2::254, 100.100.100.200). Project files cannot set false. Default: true.",
+                "type": "boolean"
+              },
+              "block_private": {
+                "description": "Blocks RFC 1918, RFC 6598 (100.64.0.0/10), link-local, and IPv6 unique local ranges. Project files cannot set false. Default: true.",
+                "type": "boolean"
+              },
+              "mode": {
+                "description": "bridge, restricted, or none. Project files can only tighten toward none. Default: bridge.",
+                "enum": [
+                  "bridge",
+                  "restricted",
+                  "none"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "on_create": {
+            "description": "Commands run inside the box container once after start and initial Git or tar sync. Default: [].",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pids_limit": {
+            "description": "Process count cap (must not exceed host.policy.max_pids). Default: 512.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ports": {
+            "description": "Container TCP ports mapped to 127.0.0.1 on the host. Default: [].",
+            "items": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "ports_unset": {
+            "description": "Inherited template port numbers to remove from this box. Default: [].",
+            "items": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "services": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "cpus": {
+                  "exclusiveMinimum": 0,
+                  "type": "number"
+                },
+                "env": {
+                  "items": {
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*=[^\\n\\x00]*$",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "image": {
+                  "type": "string"
+                },
+                "memory": {
+                  "type": "string"
+                },
+                "pids_limit": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "description": "Hardened sidecar containers (literal KEY=VALUE env only in Layer 1) on the box network. Unset sidecar cpus, memory, and pids_limit use the defaults. Default: {}.",
+            "propertyNames": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+            },
+            "type": "object"
+          },
+          "shell": {
+            "description": "Absolute path of the shell that kardus sh starts (falls back to /bin/sh). Default: /bin/bash.",
+            "pattern": "^/",
+            "type": "string"
+          },
+          "shm_size": {
+            "description": "Shared memory size for /dev/shm (for example, 2g for Chromium browser templates). Default: 64m.",
+            "type": "string"
+          },
+          "sync": {
+            "additionalProperties": false,
+            "properties": {
+              "branch_prefix": {
+                "description": "Sets the remote Git fetch refspec (+refs/heads/\u003cprefix\u003e*:refs/remotes/kardus/\u003cprefix\u003e*). Default: ai/.",
+                "type": "string"
+              },
+              "exclude": {
+                "description": "Exclude globs applied only to tar artifact sync.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "description": "git (primary code transport), manual (tar artifacts), or push-on-up (tar artifacts). Default: git.",
+                "enum": [
+                  "git",
+                  "manual",
+                  "push-on-up"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "template": {
+            "description": "Template name referenced by this box. Default: base.",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "type": "string"
+          },
+          "workdir": {
+            "description": "Absolute working directory for kardus sh and kardus run. Default: /workspace.",
+            "pattern": "^/",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+      },
+      "type": "object"
+    },
+    "templates": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "cpus": {
+            "description": "CPU cores requested (total box + sidecars must not exceed host.policy.max_cpus). Default: 2.",
+            "exclusiveMinimum": 0,
+            "type": "number"
+          },
+          "env": {
+            "description": "KEY=VALUE literals or bare KEY names written to /run/kardus/env (tmpfs). Default: [].",
+            "items": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(=[^\\n\\x00]*)?$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "env_unset": {
+            "description": "Inherited template env keys to remove from this box. Default: [].",
+            "items": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "extends": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "type": "string"
+          },
+          "gpus": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^(all|[0-9]+)$",
+                "type": "string"
+              }
+            ],
+            "description": "GPU devices passed with CDI (--device nvidia.com/gpu=...). Needs policy.allow_gpu: true. Default: 0."
+          },
+          "idle_timeout": {
+            "anyOf": [
+              {
+                "const": 0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^(0|([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$",
+                "type": "string"
+              }
+            ],
+            "description": "Layer 2 opt-in idle reaper timeout (0 keeps the box running). Stored in host state file only. Default: 0."
+          },
+          "image": {
+            "description": "OCI image reference (resolved to a digest at creation and checked against allowed_registries).",
+            "type": "string"
+          },
+          "memory": {
+            "description": "Memory limit requested (total box + sidecars must not exceed host.policy.max_memory). Default: 4g.",
+            "type": "string"
+          },
+          "network": {
+            "additionalProperties": false,
+            "properties": {
+              "allow": {
+                "description": "Approved host:port egress destinations (DNS name or IP address, no wildcards or CIDR ranges) for restricted mode (project additions need trust approval). Default: [].",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "block_metadata": {
+                "description": "Blocks cloud metadata addresses (169.254.169.254, fd00:ec2::254, 100.100.100.200). Project files cannot set false. Default: true.",
+                "type": "boolean"
+              },
+              "block_private": {
+                "description": "Blocks RFC 1918, RFC 6598 (100.64.0.0/10), link-local, and IPv6 unique local ranges. Project files cannot set false. Default: true.",
+                "type": "boolean"
+              },
+              "mode": {
+                "description": "bridge, restricted, or none. Project files can only tighten toward none. Default: bridge.",
+                "enum": [
+                  "bridge",
+                  "restricted",
+                  "none"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "on_create": {
+            "description": "Commands run inside the box container once after start and initial Git or tar sync. Default: [].",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pids_limit": {
+            "description": "Process count cap (must not exceed host.policy.max_pids). Default: 512.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ports": {
+            "description": "Container TCP ports mapped to 127.0.0.1 on the host. Default: [].",
+            "items": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "ports_unset": {
+            "description": "Inherited template port numbers to remove from this box. Default: [].",
+            "items": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "services": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "cpus": {
+                  "exclusiveMinimum": 0,
+                  "type": "number"
+                },
+                "env": {
+                  "items": {
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*=[^\\n\\x00]*$",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "image": {
+                  "type": "string"
+                },
+                "memory": {
+                  "type": "string"
+                },
+                "pids_limit": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "description": "Hardened sidecar containers (literal KEY=VALUE env only in Layer 1) on the box network. Unset sidecar cpus, memory, and pids_limit use the defaults. Default: {}.",
+            "propertyNames": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+            },
+            "type": "object"
+          },
+          "shell": {
+            "description": "Absolute path of the shell that kardus sh starts (falls back to /bin/sh). Default: /bin/bash.",
+            "pattern": "^/",
+            "type": "string"
+          },
+          "shm_size": {
+            "description": "Shared memory size for /dev/shm (for example, 2g for Chromium browser templates). Default: 64m.",
+            "type": "string"
+          },
+          "sync": {
+            "additionalProperties": false,
+            "properties": {
+              "branch_prefix": {
+                "description": "Sets the remote Git fetch refspec (+refs/heads/\u003cprefix\u003e*:refs/remotes/kardus/\u003cprefix\u003e*). Default: ai/.",
+                "type": "string"
+              },
+              "exclude": {
+                "description": "Exclude globs applied only to tar artifact sync.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "description": "git (primary code transport), manual (tar artifacts), or push-on-up (tar artifacts). Default: git.",
+                "enum": [
+                  "git",
+                  "manual",
+                  "push-on-up"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "workdir": {
+            "description": "Absolute working directory for kardus sh and kardus run. Default: /workspace.",
+            "pattern": "^/",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+      },
+      "type": "object"
+    },
+    "version": {
+      "description": "Schema version identifier (1). Default: 1.",
+      "enum": [
+        1
+      ],
+      "type": "integer"
+    }
+  },
+  "title": "Kardus local manifest",
+  "type": "object"
+}

@@ -1,0 +1,32 @@
+# Official Kardus base workspace image matching docs/04-cli-and-host-protocol.md section 5.4.
+# Multi-arch build:
+#   podman build --platform linux/amd64,linux/arm64 -t ghcr.io/ilzam/kardus-base:latest images/base
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        coreutils \
+        curl \
+        git \
+        openssh-client \
+        tar \
+        tmux \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /workspace
+
+# Safe secret loader: reads /run/kardus/env without source or eval (docs/02 section 6).
+RUN printf '%s\n' \
+    'if [ -r /run/kardus/env ]; then' \
+    '  while IFS= read -r line; do' \
+    '    [ -n "$line" ] && export "$line"' \
+    '  done < /run/kardus/env' \
+    'fi' \
+    > /etc/profile.d/kardus-env.sh \
+    && chmod 0644 /etc/profile.d/kardus-env.sh \
+    && printf '\n# Load Kardus tmpfs runtime secrets safely\n. /etc/profile.d/kardus-env.sh\n' >> /etc/bash.bashrc
+
+WORKDIR /workspace

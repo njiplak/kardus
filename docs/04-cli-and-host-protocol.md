@@ -10,7 +10,7 @@ The standalone `kardus-mcp` binary runs the Layer 4 MCP stdio server on the work
 | Command | Summary |
 | :--- | :--- |
 | `kardus init` | Prompt for `owner` if unset globally, and create a starter `./kardus.yml` in the current directory. |
-| `kardus host add <name> <ssh>` | Prompt for `owner` on first run, probe a Linux host over SSH, push the versioned host agent, and register the host. |
+| `kardus host add <name> <ssh> [--tags] [--bootstrap]` | Prompt for `owner` on first run, probe a Linux host over SSH, push the versioned host agent, and register the host. |
 | `kardus host ls` | List registered hosts with architecture, Podman version, tags, and reachability. |
 | `kardus host check [name] [--prune]` | Check SSH, Podman `>= 4.9`, `subuid` range and overlaps, `cgroups v2`, `linger`, `inotify`, CDI GPUs, missing firewall rules on running boxes, and optionally remove old host agent versions. |
 | `kardus host rm <name>` | Remove a host entry from global config (keeps remote containers unless `--purge` is set). |
@@ -24,6 +24,8 @@ The standalone `kardus-mcp` binary runs the Layer 4 MCP stdio server on the work
 | `kardus stop [box]` | Stop a running box container and its sidecars while keeping `/workspace`. |
 | `kardus rm [box] [--volumes]` | Remove a box container, its dedicated network, and sidecars (plus `/workspace` with `--volumes`). |
 | `kardus doctor` | Check local SSH config, manifest syntax, `git-remote-kardus` helper, and all hosts. |
+| `kardus config explain [box]` | Print the merged box configuration, the manifest that set each field, pending trust approvals, and Layer 1 warnings. |
+| `kardus config schema [global\|project\|local]` | Print the JSON Schema of one manifest kind for editor validation. |
 
 ### 1.2 Layer 2, Layer 3, and Layer 4 Commands
 
@@ -133,6 +135,8 @@ Workstation CLI                                    Remote Linux Host (non-root S
 - **No in-place replacement:** Each version installs under `~/.local/share/kardus/agent/<version>/kardus`. Workstations on v0.2 and v0.3 run side by side without replacing each other's binary.
 - **Version cleanup:** Running `kardus host check --prune` removes unused older host agent directories on the host.
 - **Offline hosts:** Because the workstation downloads and checks the binary locally, the host VPS or homelab never needs outbound access to GitHub for updates.
+- **Development builds:** A `-dev` build has no embedded public key. It can upload a local binary with `--agent-binary <path>` (or `KARDUS_AGENT_BINARY`) and prints a warning, because it cannot prove the binary origin. Release builds refuse every unsigned binary.
+- **Alternate SSH config:** Set `KARDUS_SSH_CONFIG` to pass an extra `ssh_config` file (`ssh -F`). The integration tests use it to reach a disposable test host.
 
 ## 4. Wire Protocol for the Host Agent (JSON-RPC 2.0)
 
@@ -160,6 +164,7 @@ Workstation CLI                                    Remote Linux Host (non-root S
 | `box.stop` | 1 | `{"id":"kardus-9f8e7d6c5b4a","timeout_sec":10}` | Stopped status for box and sidecars. |
 | `box.remove` | 1 | `{"id":"kardus-9f8e7d6c5b4a","remove_volume":false}` | Removed status for container, sidecars, network, and optional volume. |
 | `box.inspect` | 1 | `{"id":"kardus-9f8e7d6c5b4a"}` | Live status, PIDs, memory usage, mapped ports, `spec_hash`, mutable host state. |
+| `box.state.update` | 1 | `{"id":"kardus-9f8e7d6c5b4a","on_create_done":true,"idle_timeout":"45m"}` | Confirmation that the mutable host state file was updated. |
 | `box.snapshot` | 2 | `{"id":"kardus-9f8e7d6c5b4a","name":"before-refactor"}` | Snapshot ID, timestamp, storage driver (`commit`, `btrfs`, `zfs`). |
 | `box.rollback` | 2 | `{"id":"kardus-9f8e7d6c5b4a","name":"before-refactor"}` | Restored box ID and status. |
 | `box.clone` | 2 | `{"source":"kardus-9f8e7d6c5b4a","snapshot":"","target_box":"try2"}` | New derived box ID and mapped ports. |
@@ -210,6 +215,7 @@ A host agent refuses to change any box whose `dev.ilzam.kardus.schema` value is 
 | `dev.ilzam.kardus.project` | `payments-api` | Human-readable project name. |
 | `dev.ilzam.kardus.project_id` | `github.com/ilzam/payments-api` | Canonical project identifier used in box ID hashing. |
 | `dev.ilzam.kardus.box` | `dev` | Logical box name from `kardus.yml`. |
+| `dev.ilzam.kardus.service` | `db` | Sidecar service name. Kardus sets this label only on sidecar containers. |
 | `dev.ilzam.kardus.template` | `project-go` | Template name used at creation. |
 | `dev.ilzam.kardus.image_digest` | `sha256:4a1b...` | Immutable OCI digest resolved at box creation. |
 | `dev.ilzam.kardus.spec_hash` | `e3b0c44298fc` | SHA-256 hash of creation-time box spec for `kardus up` drift checks. |

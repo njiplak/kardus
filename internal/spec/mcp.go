@@ -1,5 +1,10 @@
 package spec
 
+import (
+	"maps"
+	"slices"
+)
+
 // Closed MCP action table (docs/03-config-kardus-yml.md section 6.3).
 const (
 	MCPActionBoxList              = "box.list"
@@ -25,4 +30,9 @@ var validMCPActions = map[string]struct{}{
 func IsValidMCPAction(action string) bool {
 	_, ok := validMCPActions[action]
 	return ok
+}
+
+// MCPActions returns the closed MCP action table in sorted order.
+func MCPActions() []string {
+	return slices.Sorted(maps.Keys(validMCPActions))
 }

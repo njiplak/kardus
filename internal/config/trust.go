@@ -24,27 +24,32 @@ type TrustStore struct {
 
 // LoadTrustStore reads trust.json if present, or initializes an empty store if missing.
 func LoadTrustStore(path string) (*TrustStore, error) {
-	ts := &TrustStore{
-		path:    path,
-		Records: make(map[string]TrustRecord),
+	ts := &TrustStore{path: path}
+	if err := ts.reload(); err != nil {
+		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	return ts, nil
+}
+
+func (ts *TrustStore) reload() error {
+	ts.Records = make(map[string]TrustRecord)
+	data, err := os.ReadFile(ts.path)
 	if err != nil {
 		if isNotExist(err) {
-			return ts, nil
+			return nil
 		}
-		return nil, fmt.Errorf("read trust store %s: %w", path, err)
+		return fmt.Errorf("read trust store %s: %w", ts.path, err)
 	}
 	if len(data) == 0 {
-		return ts, nil
+		return nil
 	}
 	if err := json.Unmarshal(data, ts); err != nil {
-		return nil, spec.UsageError(fmt.Sprintf("corrupt trust store %s", path), err)
+		return spec.UsageError(fmt.Sprintf("corrupt trust store %s", ts.path), err)
 	}
 	if ts.Records == nil {
 		ts.Records = make(map[string]TrustRecord)
 	}
-	return ts, nil
+	return nil
 }
 
 // Check returns any requested env names or network.allow domains not yet approved for repoPath.
@@ -94,36 +99,36 @@ func (ts *TrustStore) RequireApproved(req TrustRequirements) error {
 	)
 }
 
-// Approve merges the newly approved sets into the repository record and writes trust.json atomically (0600).
+// Approve merges the newly approved sets into the repository record and writes trust.json
+// atomically (0600). It holds a file lock and re-reads the store first, so approvals made
+// by another kardus process since LoadTrustStore are kept.
 func (ts *TrustStore) Approve(req TrustRequirements) error {
-	key := canonicalRepoKey(req.RepoPath)
-	rec := ts.Records[key]
-
-	rec.EnvNames = sortedUnion(rec.EnvNames, req.EnvNames)
-	rec.NetworkAllow = sortedUnion(rec.NetworkAllow, req.NetworkAllow)
-	ts.Records[key] = rec
-
-	return ts.Save()
+	return withFileLock(ts.path, func() error {
+		if err := ts.reload(); err != nil {
+			return err
+		}
+		key := canonicalRepoKey(req.RepoPath)
+		rec := ts.Records[key]
+		rec.EnvNames = sortedUnion(rec.EnvNames, req.EnvNames)
+		rec.NetworkAllow = sortedUnion(rec.NetworkAllow, req.NetworkAllow)
+		ts.Records[key] = rec
+		return ts.write()
+	})
 }
 
-// Save writes trust.json atomically with mode 0600.
+// Save writes trust.json atomically with mode 0600 while holding the store lock.
 func (ts *TrustStore) Save() error {
-	if err := os.MkdirAll(filepath.Dir(ts.path), 0o700); err != nil {
-		return fmt.Errorf("create trust store dir: %w", err)
-	}
+	return withFileLock(ts.path, ts.write)
+}
+
+func (ts *TrustStore) write() error {
 	raw, err := json.MarshalIndent(ts, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-
-	tmp := ts.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return fmt.Errorf("write trust store temp file: %w", err)
-	}
-	if err := os.Rename(tmp, ts.path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("replace trust store: %w", err)
+	if err := writeFileAtomic(ts.path, raw, 0o600); err != nil {
+		return fmt.Errorf("write trust store: %w", err)
 	}
 	return nil
 }

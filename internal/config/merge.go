@@ -2,7 +2,10 @@ package config
 
 import (
 	"fmt"
+	"maps"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +31,7 @@ type EnvBinding struct {
 }
 
 // ResolvedService is a fully validated Layer 1 sidecar definition.
+// CPUs, MemoryBytes, and PIDsLimit are always positive: unset values take the defaults.
 type ResolvedService struct {
 	Name        string
 	Image       string
@@ -61,6 +65,12 @@ type TrustRequirements struct {
 	NetworkAllow []string
 }
 
+// Origin records which configuration layer last set one resolved field.
+type Origin struct {
+	Source string `json:"source"`        // builtin, global, project, local, env, or cli
+	Via    string `json:"via,omitempty"` // "defaults", "template <name>", or "box"
+}
+
 // ResolvedBox is the complete merged, validated configuration for a single box.
 type ResolvedBox struct {
 	Identity     spec.Identity
@@ -89,6 +99,10 @@ type ResolvedBox struct {
 	OnCreate     []string
 	Trust        TrustRequirements
 	SpecHash     string
+
+	// Origins maps each resolved field ("cpus", "env.KEY", "services.db.image",
+	// "network.allow.<entry>") to the layer that set it.
+	Origins map[string]Origin
 }
 
 type sourceKind int
@@ -102,6 +116,40 @@ const (
 	sourceCLI
 )
 
+func (k sourceKind) String() string {
+	switch k {
+	case sourceGlobal:
+		return "global"
+	case sourceProject:
+		return "project"
+	case sourceLocal:
+		return "local"
+	case sourceEnv:
+		return "env"
+	case sourceCLI:
+		return "cli"
+	default:
+		return "builtin"
+	}
+}
+
+// layer identifies the manifest section that one apply step reads from.
+type layer struct {
+	src sourceKind
+	via string
+}
+
+func defaultsLayer() layer                         { return layer{src: sourceGlobal, via: "defaults"} }
+func templateLayer(src sourceKind, n string) layer { return layer{src: src, via: "template " + n} }
+func boxLayer(src sourceKind) layer                { return layer{src: src, via: "box"} }
+
+type sidecarDefaults struct {
+	cpus      float64
+	memory    string
+	pidsLimit int64
+	origins   map[string]Origin // origin of each default, keyed by "cpus", "memory", "pids_limit"
+}
+
 type boxBuilder struct {
 	template    string
 	host        string
@@ -113,7 +161,7 @@ type boxBuilder struct {
 	cpus        float64
 	memory      string
 	pidsLimit   int64
-	gpus        string
+	gpus        GPURequest
 	shmSize     string
 	idleTimeout DurationString
 	ports       map[int]struct{}
@@ -130,193 +178,216 @@ type boxBuilder struct {
 	envFile     string
 	onCreate    []string
 
-	projectBareEnv map[string]struct{}
-	projectAllow   map[string]struct{}
+	sidecar sidecarDefaults
+	origins map[string]Origin
 }
 
 func newBuiltinBuilder() *boxBuilder {
 	return &boxBuilder{
-		runtime:        "podman",
-		shell:          "/bin/bash",
-		workdir:        "/workspace",
-		cpus:           2,
-		memory:         "4g",
-		pidsLimit:      512,
-		gpus:           "0",
-		shmSize:        "64m",
-		idleTimeout:    "0",
-		ports:          make(map[int]struct{}),
-		services:       make(map[string]ServiceSpec),
-		networkMode:    spec.NetworkBridge,
-		allowSet:       make(map[string]struct{}),
-		blockMeta:      true,
-		blockPriv:      true,
-		syncMode:       "git",
-		branchPref:     "ai/",
-		syncExclude:    []string{".git", "node_modules", ".venv", "dist"},
-		envMap:         make(map[string]EnvBinding),
-		projectBareEnv: make(map[string]struct{}),
-		projectAllow:   make(map[string]struct{}),
+		runtime:     "podman",
+		shell:       "/bin/bash",
+		workdir:     "/workspace",
+		cpus:        2,
+		memory:      "4g",
+		pidsLimit:   512,
+		gpus:        "0",
+		shmSize:     "64m",
+		idleTimeout: "0",
+		ports:       make(map[int]struct{}),
+		services:    make(map[string]ServiceSpec),
+		networkMode: spec.NetworkBridge,
+		allowSet:    make(map[string]struct{}),
+		blockMeta:   true,
+		blockPriv:   true,
+		syncMode:    "git",
+		branchPref:  "ai/",
+		syncExclude: []string{".git", "node_modules", ".venv", "dist"},
+		envMap:      make(map[string]EnvBinding),
+		origins:     make(map[string]Origin),
 	}
 }
 
+// set checks the field rule for the layer's manifest kind and records the field origin.
+// value is only inspected for trueOnly rules, which reject false.
+func (b *boxBuilder) set(field string, l layer, value any) error {
+	rule := boxRule(field)
+	switch rule.scopeFor(l.src) {
+	case forbidden:
+		return spec.PolicyError(fmt.Sprintf("%s manifest cannot set %s", l.src, rule.Path), nil)
+	case trueOnly:
+		if v, ok := value.(bool); ok && !v {
+			return spec.PolicyError(fmt.Sprintf("%s manifest cannot set %s: false", l.src, rule.Path), nil)
+		}
+	}
+	b.origins[field] = Origin{Source: l.src.String(), Via: l.via}
+	return nil
+}
+
+func setField[T any](b *boxBuilder, field string, l layer, src *T, dst *T) error {
+	if src == nil {
+		return nil
+	}
+	if err := b.set(field, l, *src); err != nil {
+		return err
+	}
+	*dst = *src
+	return nil
+}
+
+// setPtr is setField for builder fields that stay optional pointers (sidecar settings).
+func setPtr[T any](b *boxBuilder, field string, l layer, src *T, dst **T) error {
+	if src == nil {
+		return nil
+	}
+	if err := b.set(field, l, *src); err != nil {
+		return err
+	}
+	*dst = src
+	return nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := slices.Collect(maps.Keys(m))
+	slices.Sort(keys)
+	return keys
+}
+
+// setList applies a plain list field: an explicit list (including []) replaces the inherited list.
+func setList(b *boxBuilder, field string, l layer, src *[]string, dst *[]string) error {
+	if src == nil {
+		return nil
+	}
+	if err := b.set(field, l, nil); err != nil {
+		return err
+	}
+	*dst = slices.Clone(*src)
+	if *dst == nil {
+		*dst = []string{}
+	}
+	return nil
+}
+
+func firstErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (b *boxBuilder) applyDefaults(d DefaultsConfig) error {
-	if d.Host != nil {
-		b.host = *d.Host
-	}
-	if d.Runtime != nil {
-		b.runtime = *d.Runtime
-	}
-	if d.IdleTimeout != nil {
-		b.idleTimeout = *d.IdleTimeout
-	}
-	if d.CPUs != nil {
-		b.cpus = *d.CPUs
-	}
-	if d.Memory != nil {
-		b.memory = *d.Memory
-	}
-	if d.PIDsLimit != nil {
-		b.pidsLimit = *d.PIDsLimit
-	}
-	if d.ShmSize != nil {
-		b.shmSize = *d.ShmSize
+	l := defaultsLayer()
+	err := firstErr(
+		setField(b, "host", l, d.Host, &b.host),
+		b.setRuntime(d.Runtime),
+		setField(b, "idle_timeout", l, d.IdleTimeout, &b.idleTimeout),
+		setField(b, "cpus", l, d.CPUs, &b.cpus),
+		setField(b, "memory", l, d.Memory, &b.memory),
+		setField(b, "pids_limit", l, d.PIDsLimit, &b.pidsLimit),
+		setField(b, "shm_size", l, d.ShmSize, &b.shmSize),
+	)
+	if err != nil {
+		return err
 	}
 	if d.Network != nil {
-		if err := b.applyNetwork(*d.Network, sourceGlobal); err != nil {
+		if err := b.applyNetwork(*d.Network, l); err != nil {
 			return err
 		}
 	}
 	if d.Sync != nil {
-		b.applySync(*d.Sync)
+		if err := b.applySync(*d.Sync, l); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (b *boxBuilder) applyTemplate(t TemplateSpec, src sourceKind) error {
-	if t.Image != nil {
-		b.image = *t.Image
+// setRuntime applies defaults.runtime, which has no box-level field or origin.
+func (b *boxBuilder) setRuntime(runtime *string) error {
+	if runtime == nil {
+		return nil
 	}
-	if t.Shell != nil {
-		b.shell = *t.Shell
-	}
-	if t.Workdir != nil {
-		b.workdir = *t.Workdir
-	}
-	if t.CPUs != nil {
-		b.cpus = *t.CPUs
-	}
-	if t.Memory != nil {
-		b.memory = *t.Memory
-	}
-	if t.PIDsLimit != nil {
-		b.pidsLimit = *t.PIDsLimit
-	}
-	if t.GPUs != nil {
-		b.gpus = string(*t.GPUs)
-	}
-	if t.ShmSize != nil {
-		b.shmSize = *t.ShmSize
-	}
-	if t.IdleTimeout != nil {
-		b.idleTimeout = *t.IdleTimeout
-	}
-	if err := b.applyPorts(t.Ports, t.PortsUnset); err != nil {
+	if err := validateRuntime("defaults.runtime", *runtime); err != nil {
 		return err
 	}
-	b.applyServices(t.Services)
-	if t.Network != nil {
-		if err := b.applyNetwork(*t.Network, src); err != nil {
-			return err
-		}
-	}
-	if t.Sync != nil {
-		b.applySync(*t.Sync)
-	}
-	if err := b.applyEnv(t.Env, t.EnvUnset, src); err != nil {
-		return err
-	}
-	if len(t.OnCreate) > 0 {
-		b.onCreate = slices.Clone(t.OnCreate)
-	}
+	b.runtime = *runtime
 	return nil
+}
+
+// snapshotSidecarDefaults records the limits that sidecars inherit when they set none.
+// It runs after built-in and global defaults, before any template or box.
+func (b *boxBuilder) snapshotSidecarDefaults() {
+	b.sidecar = sidecarDefaults{cpus: b.cpus, memory: b.memory, pidsLimit: b.pidsLimit, origins: map[string]Origin{}}
+	for _, field := range []string{"cpus", "memory", "pids_limit"} {
+		o, ok := b.origins[field]
+		if !ok {
+			o = Origin{Source: sourceBuiltin.String()}
+		}
+		o.Via = "sidecar default"
+		b.sidecar.origins[field] = o
+	}
+}
+
+func (b *boxBuilder) applyTemplate(name string, t TemplateSpec, src sourceKind) error {
+	return b.applyWorkload(t.WorkloadSpec, templateLayer(src, name))
 }
 
 func (b *boxBuilder) applyBox(box BoxSpec, src sourceKind) error {
-	if box.Template != nil {
-		b.template = *box.Template
-	}
-	if box.Image != nil {
-		b.image = *box.Image
-	}
-	if box.Shell != nil {
-		b.shell = *box.Shell
-	}
-	if box.Workdir != nil {
-		b.workdir = *box.Workdir
-	}
-	if box.Host != nil {
-		if src == sourceProject {
-			return spec.PolicyError("project manifest cannot set boxes.<name>.host", nil)
-		}
-		b.host = *box.Host
-	}
-	if box.NeedSet || len(box.Need) > 0 {
-		b.need = slices.Clone(box.Need)
-	}
-	if box.CPUs != nil {
-		b.cpus = *box.CPUs
-	}
-	if box.Memory != nil {
-		b.memory = *box.Memory
-	}
-	if box.PIDsLimit != nil {
-		b.pidsLimit = *box.PIDsLimit
-	}
-	if box.GPUs != nil {
-		b.gpus = string(*box.GPUs)
-	}
-	if box.ShmSize != nil {
-		b.shmSize = *box.ShmSize
-	}
-	if box.IdleTimeout != nil {
-		b.idleTimeout = *box.IdleTimeout
-	}
-	if err := b.applyPorts(box.Ports, box.PortsUnset); err != nil {
+	l := boxLayer(src)
+	err := firstErr(
+		setField(b, "template", l, box.Template, &b.template),
+		setField(b, "host", l, box.Host, &b.host),
+		setList(b, "need", l, box.Need, &b.need),
+		setField(b, "env_file", l, box.EnvFile, &b.envFile),
+	)
+	if err != nil {
 		return err
 	}
-	b.applyServices(box.Services)
-	if box.Network != nil {
-		if err := b.applyNetwork(*box.Network, src); err != nil {
+	return b.applyWorkload(box.WorkloadSpec, l)
+}
+
+func (b *boxBuilder) applyWorkload(w WorkloadSpec, l layer) error {
+	err := firstErr(
+		setField(b, "image", l, w.Image, &b.image),
+		setField(b, "shell", l, w.Shell, &b.shell),
+		setField(b, "workdir", l, w.Workdir, &b.workdir),
+		setField(b, "cpus", l, w.CPUs, &b.cpus),
+		setField(b, "memory", l, w.Memory, &b.memory),
+		setField(b, "pids_limit", l, w.PIDsLimit, &b.pidsLimit),
+		setField(b, "gpus", l, w.GPUs, &b.gpus),
+		setField(b, "shm_size", l, w.ShmSize, &b.shmSize),
+		setField(b, "idle_timeout", l, w.IdleTimeout, &b.idleTimeout),
+		b.applyPorts(w.Ports, w.PortsUnset, l),
+		b.applyServices(w.Services, l),
+	)
+	if err != nil {
+		return err
+	}
+	if w.Network != nil {
+		if err := b.applyNetwork(*w.Network, l); err != nil {
 			return err
 		}
 	}
-	if box.Sync != nil {
-		b.applySync(*box.Sync)
-	}
-	if err := b.applyEnv(box.Env, box.EnvUnset, src); err != nil {
-		return err
-	}
-	if box.EnvFile != nil {
-		if src == sourceProject {
-			return spec.PolicyError("project manifest cannot set boxes.<name>.env_file", nil)
+	if w.Sync != nil {
+		if err := b.applySync(*w.Sync, l); err != nil {
+			return err
 		}
-		b.envFile = *box.EnvFile
 	}
-	if box.OnCreateSet || len(box.OnCreate) > 0 {
-		b.onCreate = slices.Clone(box.OnCreate)
-	}
-	return nil
+	return firstErr(
+		b.applyEnv(w.Env, w.EnvUnset, l),
+		setList(b, "on_create", l, w.OnCreate, &b.onCreate),
+	)
 }
 
-func (b *boxBuilder) applyNetwork(n NetworkSpec, src sourceKind) error {
+func (b *boxBuilder) applyNetwork(n NetworkSpec, l layer) error {
 	if n.Mode != nil {
 		newMode := *n.Mode
 		newRank, ok := spec.NetworkModeRank(newMode)
 		if !ok {
 			return spec.UsageError(fmt.Sprintf("invalid network.mode %q: must be bridge, restricted, or none", newMode), nil)
 		}
-		if src == sourceProject {
+		if l.src == sourceProject && boxRule("network.mode").Merge == mergeTighten {
 			curRank, _ := spec.NetworkModeRank(b.networkMode)
 			if newRank < curRank {
 				return spec.PolicyError(
@@ -325,87 +396,84 @@ func (b *boxBuilder) applyNetwork(n NetworkSpec, src sourceKind) error {
 				)
 			}
 		}
+		if err := b.set("network.mode", l, newMode); err != nil {
+			return err
+		}
 		b.networkMode = newMode
 	}
 	for _, entry := range n.Allow {
-		if err := spec.ValidateNetworkAllowEntry(entry); err != nil {
+		canon, err := spec.CanonicalNetworkAllowEntry(entry)
+		if err != nil {
 			return err
 		}
-		b.allowSet[entry] = struct{}{}
-		if src == sourceProject {
-			b.projectAllow[entry] = struct{}{}
+		field := "network.allow." + canon
+		// Union merge: an entry that a trusted layer already lists keeps that origin,
+		// so only entries that come from the project alone need trust approval.
+		if prev, seen := b.origins[field]; seen && prev.Source != sourceProject.String() {
+			continue
 		}
-	}
-	if n.BlockMetadata != nil {
-		if src == sourceProject && !*n.BlockMetadata {
-			return spec.PolicyError("project manifest cannot set network.block_metadata: false", nil)
+		if err := b.set(field, l, canon); err != nil {
+			return err
 		}
-		b.blockMeta = *n.BlockMetadata
+		b.allowSet[canon] = struct{}{}
 	}
-	if n.BlockPrivate != nil {
-		if src == sourceProject && !*n.BlockPrivate {
-			return spec.PolicyError("project manifest cannot set network.block_private: false", nil)
-		}
-		b.blockPriv = *n.BlockPrivate
-	}
-	return nil
+	return firstErr(
+		setField(b, "network.block_metadata", l, n.BlockMetadata, &b.blockMeta),
+		setField(b, "network.block_private", l, n.BlockPrivate, &b.blockPriv),
+	)
 }
 
-func (b *boxBuilder) applySync(s SyncSpec) {
-	if s.Mode != nil {
-		b.syncMode = *s.Mode
-	}
-	if s.BranchPrefix != nil {
-		b.branchPref = *s.BranchPrefix
-	}
-	if s.ExcludeSet || len(s.Exclude) > 0 {
-		b.syncExclude = slices.Clone(s.Exclude)
-	}
+func (b *boxBuilder) applySync(s SyncSpec, l layer) error {
+	return firstErr(
+		setField(b, "sync.mode", l, s.Mode, &b.syncMode),
+		setField(b, "sync.branch_prefix", l, s.BranchPrefix, &b.branchPref),
+		setList(b, "sync.exclude", l, s.Exclude, &b.syncExclude),
+	)
 }
 
-func (b *boxBuilder) applyPorts(ports []int, unset []int) error {
+func (b *boxBuilder) applyPorts(ports []int, unset []int, l layer) error {
 	for _, p := range ports {
 		if err := spec.ValidatePort(p); err != nil {
+			return err
+		}
+		if err := b.set("ports."+strconv.Itoa(p), l, p); err != nil {
 			return err
 		}
 		b.ports[p] = struct{}{}
 	}
 	for _, p := range unset {
+		if err := b.set("ports_unset", l, p); err != nil {
+			return err
+		}
 		delete(b.ports, p)
+		delete(b.origins, "ports."+strconv.Itoa(p))
 	}
 	return nil
 }
 
-func (b *boxBuilder) applyServices(svcs map[string]ServiceSpec) {
-	for name, incoming := range svcs {
-		cur, exists := b.services[name]
-		if !exists {
-			b.services[name] = ServiceSpec{
-				Image:     incoming.Image,
-				CPUs:      incoming.CPUs,
-				Memory:    incoming.Memory,
-				PIDsLimit: incoming.PIDsLimit,
-				Env:       slices.Clone(incoming.Env),
-			}
-			continue
-		}
-		if incoming.Image != nil {
-			cur.Image = incoming.Image
-		}
-		if incoming.CPUs != nil {
-			cur.CPUs = incoming.CPUs
-		}
-		if incoming.Memory != nil {
-			cur.Memory = incoming.Memory
-		}
-		if incoming.PIDsLimit != nil {
-			cur.PIDsLimit = incoming.PIDsLimit
+func (b *boxBuilder) applyServices(svcs map[string]ServiceSpec, l layer) error {
+	for _, name := range sortedKeys(svcs) {
+		incoming := svcs[name]
+		prefix := "services." + name + "."
+		cur := b.services[name]
+		err := firstErr(
+			setPtr(b, prefix+"image", l, incoming.Image, &cur.Image),
+			setPtr(b, prefix+"cpus", l, incoming.CPUs, &cur.CPUs),
+			setPtr(b, prefix+"memory", l, incoming.Memory, &cur.Memory),
+			setPtr(b, prefix+"pids_limit", l, incoming.PIDsLimit, &cur.PIDsLimit),
+		)
+		if err != nil {
+			return err
 		}
 		if len(incoming.Env) > 0 {
+			if err := b.set(prefix+"env", l, nil); err != nil {
+				return err
+			}
 			cur.Env = mergeLiteralEnvSlice(cur.Env, incoming.Env)
 		}
 		b.services[name] = cur
 	}
+	return nil
 }
 
 func mergeLiteralEnvSlice(base, incoming []string) []string {
@@ -428,26 +496,29 @@ func mergeLiteralEnvSlice(base, incoming []string) []string {
 	return out
 }
 
-func (b *boxBuilder) applyEnv(entries []string, unset []string, src sourceKind) error {
+func (b *boxBuilder) applyEnv(entries []string, unset []string, l layer) error {
 	for _, raw := range entries {
 		key, val, hasVal, err := spec.ParseEnvEntry(raw)
 		if err != nil {
+			return err
+		}
+		if err := b.set("env."+key, l, nil); err != nil {
 			return err
 		}
 		if _, exists := b.envMap[key]; !exists {
 			b.envOrder = append(b.envOrder, key)
 		}
 		b.envMap[key] = EnvBinding{Key: key, Value: val, HasValue: hasVal}
-		if src == sourceProject && !hasVal {
-			b.projectBareEnv[key] = struct{}{}
-		}
 	}
 	for _, key := range unset {
 		if err := spec.ValidateEnvKey(key); err != nil {
 			return err
 		}
+		if err := b.set("env_unset", l, nil); err != nil {
+			return err
+		}
 		delete(b.envMap, key)
-		delete(b.projectBareEnv, key)
+		delete(b.origins, "env."+key)
 	}
 	return nil
 }
@@ -463,22 +534,42 @@ func parseRAMBytes(s string) (int64, error) {
 	return n, nil
 }
 
+// validCPUs reports whether a CPU request is a finite positive number.
+func validCPUs(v float64) bool {
+	return v > 0 && !math.IsInf(v, 0) && !math.IsNaN(v)
+}
+
+func validateRuntime(label, runtime string) error {
+	switch runtime {
+	case "podman", "incus", "docker":
+		return nil
+	default:
+		return spec.UsageError(fmt.Sprintf("%s %q is unsupported (expected podman, incus, or docker)", label, runtime), nil)
+	}
+}
+
 // ValidateAgainstHostPolicy enforces host.policy resource caps (combined box + sidecars),
 // GPU approval, and allowed_registries for both the main container and all sidecars.
+// Every limit on a ResolvedBox is positive, so sidecars cannot lower or skip the totals.
 func ValidateAgainstHostPolicy(box *ResolvedBox, hostName string, host HostConfig) error {
 	policy := host.Policy
 
 	totalCPUs := box.CPUs
 	totalMem := box.MemoryBytes
+	limitsValid := validCPUs(box.CPUs) && box.MemoryBytes > 0 && box.PIDsLimit > 0
 	for _, svc := range box.Services {
 		totalCPUs += svc.CPUs
 		totalMem += svc.MemoryBytes
+		limitsValid = limitsValid && validCPUs(svc.CPUs) && svc.MemoryBytes > 0 && svc.PIDsLimit > 0
 		if policy.MaxPIDs != nil && svc.PIDsLimit > *policy.MaxPIDs {
 			return spec.PolicyError(
 				fmt.Sprintf("service %q pids_limit %d exceeds host %q policy.max_pids %d", svc.Name, svc.PIDsLimit, hostName, *policy.MaxPIDs),
 				nil,
 			)
 		}
+	}
+	if !limitsValid {
+		return spec.PolicyError(fmt.Sprintf("box %q has a missing or non-positive resource limit", box.Identity.Box), nil)
 	}
 
 	if policy.MaxCPUs != nil && totalCPUs > *policy.MaxCPUs {

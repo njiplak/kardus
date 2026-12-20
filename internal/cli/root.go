@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"go.yaml.in/yaml/v4"
 	"golang.org/x/term"
 
 	"ilzam.dev/kardus/internal/config"
@@ -70,17 +69,20 @@ func NewRootCmd(ioStreams IO) (*cobra.Command, *GlobalFlags) {
 	root.AddCommand(
 		newVersionCmd(flags, ioStreams),
 		newInitCmd(flags, ioStreams),
-		newHostCmd(flags),
-		newStubCmd("up [box]", "Create or start a box and sidecars"),
-		newStubCmd("sh [box]", "Attach an interactive terminal session to a box"),
-		newStubCmd("run [box] -- <cmd...>", "Run a single command inside a box"),
-		newSyncCmd(),
-		newStubCmd("expose [box] <port>", "Forward a box port to 127.0.0.1"),
-		newStubCmd("ls", "List boxes across configured hosts"),
-		newStubCmd("stop [box]", "Stop a running box while keeping /workspace"),
-		newStubCmd("rm [box]", "Remove a box, its network, and sidecars"),
-		newStubCmd("doctor", "Check local SSH config, manifests, helpers, and hosts"),
-		newAgentCmd(),
+		newHostCmd(flags, ioStreams),
+		newUpCmd(flags, ioStreams),
+		newShCmd(flags, ioStreams),
+		newRunCmd(flags, ioStreams),
+		newSyncCmd(flags, ioStreams),
+		newExposeCmd(flags, ioStreams),
+		newLsCmd(flags, ioStreams),
+		newStopCmd(flags, ioStreams),
+		newRmCmd(flags, ioStreams),
+		newSnapCmd(flags, ioStreams),
+		newCloneCmd(flags, ioStreams),
+		newDoctorCmd(flags, ioStreams),
+		newConfigCmd(flags, ioStreams),
+		newAgentCmd(ioStreams),
 	)
 
 	return root, flags
@@ -92,6 +94,7 @@ func Execute(ctx context.Context, args []string, ioStreams IO) int {
 		ioStreams = defaultIO()
 	}
 	root, flags := NewRootCmd(ioStreams)
+	markCommandErrors(root)
 	root.SetArgs(args)
 
 	err := root.ExecuteContext(ctx)
@@ -99,20 +102,50 @@ func Execute(ctx context.Context, args []string, ioStreams IO) int {
 		return spec.ExitOK
 	}
 
-	// Map Cobra flag/argument parse failures to ExitUsageConfig (2) unless already typed.
 	var se *spec.Error
-	if !errors.As(err, &se) {
-		err = spec.UsageError(err.Error(), nil)
-		errors.As(err, &se)
+	var cmdErr *commandError
+	switch {
+	case errors.As(err, &se):
+		// Typed errors carry their own exit code.
+	case errors.As(err, &cmdErr):
+		// An untyped error from a command body is an unexpected runtime failure (exit 1).
+		se = &spec.Error{Code: spec.ExitGeneral, Category: "general", Message: cmdErr.Err.Error(), Err: cmdErr.Err}
+	default:
+		// Everything else comes from Cobra itself: unknown commands, bad flags, or bad arguments.
+		se = spec.UsageError(err.Error(), nil)
 	}
 
+	if se.Silent {
+		return spec.ExitCode(se)
+	}
 	if flags.JSON {
 		payload := map[string]any{"error": se}
 		_ = json.NewEncoder(ioStreams.Err).Encode(payload)
 	} else {
-		fmt.Fprintf(ioStreams.Err, "error: %s\n", err.Error())
+		fmt.Fprintf(ioStreams.Err, "error: %s\n", se.Error())
 	}
-	return spec.ExitCode(err)
+	return spec.ExitCode(se)
+}
+
+// commandError marks an error returned by a command's RunE so Execute can tell it apart
+// from Cobra's own flag, argument, and unknown-command errors.
+type commandError struct{ Err error }
+
+func (e *commandError) Error() string { return e.Err.Error() }
+func (e *commandError) Unwrap() error { return e.Err }
+
+func markCommandErrors(cmd *cobra.Command) {
+	if run := cmd.RunE; run != nil {
+		cmd.RunE = func(c *cobra.Command, args []string) error {
+			if err := run(c, args); err != nil {
+				return &commandError{Err: err}
+			}
+			return nil
+		}
+	}
+	for _, sub := range cmd.Commands() {
+		markCommandErrors(sub)
+	}
 }
 
 func newVersionCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
@@ -176,7 +209,12 @@ func runInit(workDir, ownerFlag string, force bool, flags *GlobalFlags, ioStream
 	if globalPath == "" {
 		globalPath = paths.GlobalConfigFile()
 	}
+	projectPath := flags.ProjectFile
+	if projectPath == "" {
+		projectPath = filepath.Join(workDir, "kardus.yml")
+	}
 
+	// Check everything before writing anything, so a failed init changes no file.
 	global := &config.GlobalManifest{Version: 1}
 	if raw, err := os.ReadFile(globalPath); err == nil {
 		global, err = config.ParseGlobalManifest(raw)
@@ -186,48 +224,21 @@ func runInit(workDir, ownerFlag string, force bool, flags *GlobalFlags, ioStream
 	} else if !os.IsNotExist(err) {
 		return spec.UsageError(fmt.Sprintf("read global manifest %s", globalPath), err)
 	}
-
-	ownerUpdated := false
-	if global.Owner == "" {
-		owner := strings.TrimSpace(ownerFlag)
-		if owner == "" {
-			if flags.JSON {
-				return spec.UsageError("global owner is unset; pass --owner in --json mode", nil)
-			}
-			if f, ok := ioStreams.In.(*os.File); ok && !term.IsTerminal(int(f.Fd())) {
-				return spec.UsageError("global owner is unset and stdin is not a terminal; pass --owner", nil)
-			}
-			fmt.Fprint(ioStreams.Err, "Enter your Kardus owner name (lowercase letters, digits, hyphens): ")
-			line, readErr := bufio.NewReader(ioStreams.In).ReadString('\n')
-			if readErr != nil && len(line) == 0 {
-				return spec.UsageError("read owner name", readErr)
-			}
-			owner = strings.TrimSpace(line)
-		}
-		if err := spec.ValidateName("owner", owner); err != nil {
-			return err
-		}
-		global.Owner = owner
-		if global.Version == 0 {
-			global.Version = 1
-		}
-		if err := writeYAMLAtomic(globalPath, global); err != nil {
-			return err
-		}
-		ownerUpdated = true
-	}
-
-	projectPath := flags.ProjectFile
-	if projectPath == "" {
-		projectPath = filepath.Join(workDir, "kardus.yml")
-	}
 	if !force {
 		if _, err := os.Stat(projectPath); err == nil {
 			return spec.UsageError(fmt.Sprintf("%s already exists (use --force to overwrite)", projectPath), nil)
 		}
 	}
 
-	projectName := sanitizeProjectName(filepath.Base(workDir))
+	owner := global.Owner
+	ownerUpdated := owner == ""
+	if ownerUpdated {
+		owner, err = promptOwner(ownerFlag, flags, ioStreams)
+		if err != nil {
+			return err
+		}
+	}
+
 	starter := fmt.Sprintf(`version: 1
 
 project: %s
@@ -239,117 +250,113 @@ boxes:
     memory: 4g
     sync:
       mode: git
-`, projectName)
+`, spec.SanitizeName(filepath.Base(workDir), "workspace"))
 
-	if err := os.WriteFile(projectPath, []byte(starter), 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", projectPath, err)
+	created, err := writeStarterManifest(projectPath, []byte(starter), force)
+	if err != nil {
+		return err
+	}
+	if ownerUpdated {
+		// SetGlobalOwner edits the YAML node tree, so existing comments and keys survive.
+		if err := config.SetGlobalOwner(globalPath, owner); err != nil {
+			if created {
+				_ = os.Remove(projectPath)
+			}
+			return err
+		}
 	}
 
 	if flags.JSON {
 		return json.NewEncoder(ioStreams.Out).Encode(map[string]any{
-			"owner":         global.Owner,
+			"owner":         owner,
 			"owner_updated": ownerUpdated,
 			"global_config": globalPath,
 			"project_file":  projectPath,
 		})
 	}
 	if ownerUpdated {
-		fmt.Fprintf(ioStreams.Out, "Saved owner %q to %s\n", global.Owner, globalPath)
+		fmt.Fprintf(ioStreams.Out, "Saved owner %q to %s\n", owner, globalPath)
 	}
 	fmt.Fprintf(ioStreams.Out, "Created %s\n", projectPath)
 	return nil
 }
 
-func writeYAMLAtomic(path string, v any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create dir for %s: %w", path, err)
-	}
-	raw, err := yaml.Dump(v, yaml.WithIndent(2))
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-func sanitizeProjectName(name string) string {
-	lower := strings.ToLower(name)
-	var b strings.Builder
-	for _, r := range lower {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('-')
+// promptOwner returns the --owner flag value or asks for an owner name on a terminal.
+func promptOwner(ownerFlag string, flags *GlobalFlags, ioStreams IO) (string, error) {
+	owner := strings.TrimSpace(ownerFlag)
+	if owner == "" {
+		if flags.JSON {
+			return "", spec.UsageError("global owner is unset; pass --owner in --json mode", nil)
 		}
+		if f, ok := ioStreams.In.(*os.File); ok && !term.IsTerminal(int(f.Fd())) {
+			return "", spec.UsageError("global owner is unset and stdin is not a terminal; pass --owner", nil)
+		}
+		fmt.Fprint(ioStreams.Err, "Enter your Kardus owner name (lowercase letters, digits, hyphens): ")
+		line, readErr := bufio.NewReader(ioStreams.In).ReadString('\n')
+		if readErr != nil && len(line) == 0 {
+			return "", spec.UsageError("read owner name", readErr)
+		}
+		owner = strings.TrimSpace(line)
 	}
-	s := strings.Trim(b.String(), "-")
-	if s == "" {
-		return "workspace"
+	if err := spec.ValidateName("owner", owner); err != nil {
+		return "", err
 	}
-	if len(s) > 63 {
-		s = s[:63]
-	}
-	return s
+	return owner, nil
 }
 
-func newHostCmd(flags *GlobalFlags) *cobra.Command {
+// writeStarterManifest writes the starter ./kardus.yml. Without --force it uses O_EXCL,
+// so a file created after the existence check is never overwritten. It reports whether
+// it created a new file, which init removes again if the owner update fails.
+func writeStarterManifest(path string, data []byte, force bool) (bool, error) {
+	flag := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	if force {
+		flag = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, flag, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return false, spec.UsageError(fmt.Sprintf("%s already exists (use --force to overwrite)", path), nil)
+	}
+	if err != nil {
+		return false, fmt.Errorf("write %s: %w", path, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return !force, fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return !force, fmt.Errorf("write %s: %w", path, err)
+	}
+	return !force, nil
+}
+
+func newHostCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "host",
 		Short: "Register, inspect, check, and remove Linux hosts",
 	}
 	cmd.AddCommand(
-		newStubCmd("add <name> <ssh>", "Probe a Linux host over SSH, push the host agent, and register it"),
-		newStubCmd("ls", "List registered hosts with arch, Podman version, tags, and reachability"),
-		newStubCmd("check [name]", "Verify SSH, Podman >= 4.9, subuid, cgroups v2, linger, and firewalls"),
-		newStubCmd("rm <name>", "Remove a host from global config"),
-	)
-	_ = flags
-	return cmd
-}
-
-func newSyncCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "sync",
-		Short: "Stream build artifacts between workstation and box /workspace",
-	}
-	cmd.AddCommand(
-		newStubCmd("push [box]", "Stream local artifacts into /workspace (tar mode)"),
-		newStubCmd("pull [box] [path]", "Safely copy artifacts from /workspace using os.Root"),
+		newHostAddCmd(flags, ioStreams),
+		newHostLsCmd(flags, ioStreams),
+		newHostCheckCmd(flags, ioStreams),
+		newHostRmCmd(flags, ioStreams),
+		newHostDaemonCmd(flags, ioStreams),
 	)
 	return cmd
 }
 
-func newAgentCmd() *cobra.Command {
+func newAgentCmd(ioStreams IO) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:    "agent",
 		Short:  "Internal remote Linux host agent commands",
 		Hidden: true,
 	}
 	cmd.AddCommand(
-		newStubCmd("stdio", "Serve newline-delimited JSON-RPC 2.0 over stdin/stdout"),
-		newStubCmd("exec", "Execute a base64url-encoded box command directly without a remote shell"),
-		newStubCmd("daemon", "Run the Layer 2 user-level systemd Unix socket daemon"),
+		newAgentStdioCmd(ioStreams),
+		newAgentExecCmd(ioStreams),
+		newAgentFirewallCmd(),
+		newAgentProxyCmd(),
+		newAgentSSHRelayCmd(ioStreams),
+		newAgentDaemonCmd(ioStreams),
 	)
 	return cmd
-}
-
-func newStubCmd(use, short string) *cobra.Command {
-	return &cobra.Command{
-		Use:   use,
-		Short: short,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return &spec.Error{
-				Code:     spec.ExitGeneral,
-				Category: "not_implemented",
-				Message:  fmt.Sprintf("command %q is not implemented yet", cmd.CommandPath()),
-			}
-		},
-	}
 }

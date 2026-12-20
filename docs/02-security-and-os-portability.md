@@ -101,6 +101,8 @@ Every sidecar container in `boxes.<name>.services` receives every control in the
 That includes `--userns=auto`, capability drops, `no-new-privileges`, `--restart=no`, namespace firewall rules, `allowed_registries`, digest resolution, and `spec_hash` tracking.
 In Layer 1, sidecar `env` accepts literal `KEY=VALUE` entries only and never forwards workstation secrets.
 Kardus sums the CPU and memory of the main box plus all sidecars and checks that total against `host.policy.max_cpus` and `host.policy.max_memory`.
+A sidecar without its own `cpus`, `memory`, or `pids_limit` receives the `defaults` value, so every sidecar runs with a limit and counts toward the total.
+Kardus rejects any limit that is zero, negative, or not a finite number.
 
 NOTE: If a later layer adds host bind mounts, the host policy must list approved roots (`hosts.<name>.policy.mount_roots`). The host agent must resolve all symlinks before checking paths.
 
@@ -113,7 +115,7 @@ Kardus secures both inbound and outbound traffic across the main box and every s
 - **Per-box network isolation:** Every box creates its own container network so boxes cannot connect to sibling boxes.
 - **Localhost-only inbound ports:** Every declared box port binds to `127.0.0.1` on the host. Public previews need Layer 3 `--public` and host policy approval.
 - **Project tightening only:** A project `./kardus.yml` can only move `network.mode` toward stricter isolation (`bridge` to `restricted` to `none`), never toward `bridge`. A project manifest cannot set `block_metadata: false` or `block_private: false`.
-- **Default metadata and LAN egress blocks (Layer 1):** In every network mode, `block_metadata: true` blocks `169.254.169.254`. `block_private: true` blocks RFC 1918 and link-local IP ranges.
+- **Default metadata and LAN egress blocks (Layer 1):** In every network mode, `block_metadata: true` blocks the cloud metadata addresses `169.254.169.254`, `fd00:ec2::254`, and `100.100.100.200`. `block_private: true` blocks RFC 1918, link-local, and IPv6 unique local ranges. It also blocks the RFC 6598 shared range `100.64.0.0/10`, which Tailscale uses for homelab hosts.
 - **Namespace firewall lifecycle (Layer 1):** On every start of a box or sidecar, the host agent runs three steps. First, run `podman init` to create the network namespace without starting the process. Second, install firewall rules in that namespace. Third, run `podman start`. Because `--restart=no` is mandatory, no container starts outside `box.start`. `kardus host check` reports any running Kardus container missing firewall rules.
 - **Per-box egress proxy sidecar (Layer 1 `restricted` mode):** In `network.mode: restricted`, Kardus runs a managed filtering proxy sidecar on the box network with that box's approved `allow` domains. Namespace firewall rules let outbound traffic reach only that proxy sidecar. Until the proxy sidecar exists, `kardus up` **fails closed** with exit code `5` for any `restricted` box (users can set `bridge` in `kardus.local.yml`).
 - **Offline mode:** `network.mode: none` gives zero outbound network access for offline tests.
@@ -129,6 +131,7 @@ Secrets must never appear in container configuration, command arguments, host di
   ```sh
   while IFS= read -r line; do export "$line"; done < /run/kardus/env
   ```
+- **Keep box values out of host process settings:** The box can rewrite `/run/kardus/env` because it runs as container root. So `agent exec` never puts a key in the host `podman` environment when the host agent already has that key, or when the key changes host process behavior (`LD_*`, `PATH`, `CONTAINERS_*`, `GODEBUG`, proxy settings, and similar). Those keys stay readable inside the box through the profile script.
 - **Secret rotation:** After a user rotates a token on the workstation, running `kardus up` or `kardus sh` rewrites `/run/kardus/env`. New shells and later `kardus run` calls immediately read the rotated values. Processes started before rotation keep their old environment until restarted.
 - **Zero snapshot leakage:** Because `podman commit` never copies `tmpfs` mounts, snapshots and clones contain zero secrets. Integration tests must run `podman inspect` on a box and `podman image inspect` on a snapshot and fail if any secret value appears.
 - **No Git tokens inside AI boxes:** With `git-remote-kardus` (`sync.mode: git`), the workstation pushes and fetches Git branches directly over SSH. AI boxes do not need `GITHUB_TOKEN` or host `~/.ssh` mounts.

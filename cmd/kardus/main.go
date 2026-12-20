@@ -2,29 +2,31 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
 
 	"ilzam.dev/kardus/internal/cli"
-	"ilzam.dev/kardus/internal/spec"
 )
 
 func main() {
+	os.Exit(run())
+}
+
+// run holds every deferred cleanup so main can exit with the returned code.
+func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if filepath.Base(os.Args[0]) == "git-remote-kardus" {
-		fmt.Fprintln(os.Stderr, "error: git-remote-kardus helper is not implemented yet")
-		os.Exit(spec.ExitGeneral)
-	}
-
-	code := cli.Execute(ctx, os.Args[1:], cli.IO{
+	ioStreams := cli.IO{
 		In:  os.Stdin,
 		Out: os.Stdout,
 		Err: os.Stderr,
-	})
-	os.Exit(code)
+	}
+	if filepath.Base(os.Args[0]) == "git-remote-kardus" {
+		return cli.RunGitRemoteHelper(ctx, os.Args[1:], ioStreams)
+	}
+
+	return cli.Execute(ctx, os.Args[1:], ioStreams)
 }

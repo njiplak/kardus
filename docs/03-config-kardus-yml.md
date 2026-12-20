@@ -34,7 +34,7 @@ Kardus applies explicit merge behavior per field kind so boxes never lose inheri
 - **Map fields** (such as `templates`, `boxes`, `services`, `network`): keys merge recursively, and higher precedence replaces matching keys.
 - **Keyed list fields (`env` and `ports`):** Higher precedence merges by key (variable name for `env`, port number for `ports`) instead of wiping inherited entries. Use `env_unset` or `ports_unset` to remove an inherited entry explicitly.
 - **Approved egress domains (`network.allow`):** Merges as the union of global entries, local entries, and user-approved project entries.
-- **Plain list fields (`need`, `sync.exclude`, `on_create`):** Higher precedence replaces the list.
+- **Plain list fields (`need`, `sync.exclude`, `on_create`):** Higher precedence replaces the list. An explicit empty list (`[]`) clears the inherited list in every manifest, template, and `defaults` section.
 
 ## 3. Global Manifest Schema (`~/.config/kardus/kardus.yml`)
 
@@ -226,10 +226,12 @@ boxes:
 | `hosts.<name>.tags` | list | `[]` | replace | Yes | **No** | **No** | Capability tags matched by box `need` selectors. |
 | `hosts.<name>.runtime` | string | `podman` | replace | Yes | **No** | **No** | Runtime engine (`podman` in Layer 1, with `incus` or `docker` optional later). |
 | `hosts.<name>.policy.*` | map | strict | recursive | Yes | **No** | **No** | Resource caps (combined box + sidecars), GPU approval, exposure, and registry rules. |
-| `project` | string | Git remote | replace | No | Yes | No | Readable project name stored in OCI labels. |
+| `project` | string | Git remote | replace | **No** | Yes | **No** | Readable project name stored in OCI labels. |
 | `templates.<name>` | map | none | recursive | Yes | Yes | Yes | Reusable box blueprint (`extends`, `image`, `shell`, `workdir`, limits, ports, env). |
 | `boxes.<name>.template` | string | `base` | replace | Yes | Yes | Yes | Template name referenced by this box. |
 | `boxes.<name>.image` | string | template | replace | Yes | Yes | Yes | OCI image reference (resolved to a digest at creation and checked against `allowed_registries`). |
+| `boxes.<name>.shell` | string | `/bin/bash` | replace | Yes | Yes | Yes | Absolute path of the shell that `kardus sh` starts (falls back to `/bin/sh`). |
+| `boxes.<name>.workdir` | string | `/workspace` | replace | Yes | Yes | Yes | Absolute working directory for `kardus sh` and `kardus run`. |
 | `boxes.<name>.host` | string | defaults | replace | Yes | **No** | Yes | Personal host name from global `hosts`. Forbidden in shared `./kardus.yml`. |
 | `boxes.<name>.need` | list | `[]` | replace | Yes | Yes | Yes | Needed host tags, such as `[gpu]` or `[high-ram, arch:amd64]`. |
 | `boxes.<name>.cpus` | number | `2` | replace | Yes | Yes | Yes | CPU cores requested (total box + sidecars must not exceed `host.policy.max_cpus`). |
@@ -239,11 +241,11 @@ boxes:
 | `boxes.<name>.shm_size` | string | `64m` | replace | Yes | Yes | Yes | Shared memory size for `/dev/shm` (for example, `2g` for Chromium browser templates). |
 | `boxes.<name>.ports` | list | `[]` | by port | Yes | Yes | Yes | Container TCP ports mapped to `127.0.0.1` on the host. |
 | `boxes.<name>.ports_unset` | list | `[]` | remove | Yes | Yes | Yes | Inherited template port numbers to remove from this box. |
-| `boxes.<name>.services` | map | `{}` | recursive | Yes | Yes | Yes | Hardened sidecar containers (literal `KEY=VALUE` env only in Layer 1) on the box network. |
+| `boxes.<name>.services` | map | `{}` | recursive | Yes | Yes | Yes | Hardened sidecar containers (literal `KEY=VALUE` env only in Layer 1) on the box network. Unset sidecar `cpus`, `memory`, and `pids_limit` use the defaults. |
 | `boxes.<name>.network.mode` | string | `bridge` | tighten only | Yes | Yes | Yes | `bridge`, `restricted`, or `none`. Project files can only tighten toward `none`. |
-| `boxes.<name>.network.allow` | list | `[]` | union | Yes | Yes | Yes | Approved `host:port` egress destinations for `restricted` mode (project additions need trust approval). |
-| `boxes.<name>.network.block_metadata` | bool | `true` | replace | Yes | **No** (`false`) | Yes | Blocks `169.254.169.254`. Project files cannot set `false`. |
-| `boxes.<name>.network.block_private` | bool | `true` | replace | Yes | **No** (`false`) | Yes | Blocks RFC 1918 and link-local IP ranges. Project files cannot set `false`. |
+| `boxes.<name>.network.allow` | list | `[]` | union | Yes | Yes | Yes | Approved `host:port` egress destinations (DNS name or IP address, no wildcards or CIDR ranges) for `restricted` mode (project additions need trust approval). |
+| `boxes.<name>.network.block_metadata` | bool | `true` | replace | Yes | **No** (`false`) | Yes | Blocks cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`). Project files cannot set `false`. |
+| `boxes.<name>.network.block_private` | bool | `true` | replace | Yes | **No** (`false`) | Yes | Blocks RFC 1918, RFC 6598 (`100.64.0.0/10`), link-local, and IPv6 unique local ranges. Project files cannot set `false`. |
 | `boxes.<name>.idle_timeout` | duration | `0` | replace | Yes | Yes | Yes | Layer 2 opt-in idle reaper timeout (`0` keeps the box running). Stored in host state file only. |
 | `boxes.<name>.sync.mode` | string | `git` | replace | Yes | Yes | Yes | `git` (primary code transport), `manual` (tar artifacts), or `push-on-up` (tar artifacts). |
 | `boxes.<name>.sync.branch_prefix` | string | `ai/` | replace | Yes | Yes | Yes | Sets the remote Git fetch refspec (`+refs/heads/<prefix>*:refs/remotes/kardus/<prefix>*`). |
@@ -287,6 +289,22 @@ The validator checks every entry in `mcp.allowed_actions` against the closed tab
 | `box.remove` | `box.remove` (`remove_volume: false`) | Never removes `/workspace` volumes. |
 | `box.remove_with_volumes` | `box.remove` (`remove_volume: true`) | Opt-in only and omitted from default action lists. |
 
+### 6.4 Editor Validation and Merge Inspection
+
+Kardus generates one JSON Schema for each manifest kind from the same Go types and field registry that the parser uses.
+The repository stores the generated files in `schemas/`, and `kardus config schema [global|project|local]` prints them.
+To get editor completion and checks, add this first line to a manifest (adjust the relative path for your repository):
+
+```text
+# yaml-language-server: $schema=schemas/kardus.project.schema.json
+```
+
+Run `kardus config explain [box]` to see the merged value of every box field.
+The output names the manifest and section that set each value, and it marks the fields that recreate the container when they change.
+The command masks env values and lists the project env names and `network.allow` entries that still need trust approval.
+
+NOTE: The field reference table in section 6 is generated from the field registry in `internal/config/fields.go`. Run `go test ./internal/config -run 'Docs|Schema' -update` after you change a field.
+
 ## 7. Safeguards for Semi-Trusted Project Manifests
 
 Under the Level 2 threat model, a user can clone a third-party repository and run Kardus inside it.
@@ -299,6 +317,9 @@ Kardus enforces strict parse-time rules on every `./kardus.yml` (each rule must 
 - **Content-keyed trust approval:** When `./kardus.yml` lists bare env names or `network.allow` domains, Kardus asks for approval. Kardus stores the approval in `$XDG_STATE_HOME/kardus/trust.json`. The key is the repository path plus the sorted env names and sorted `network.allow` domains. If either set grows after a `git pull`, Kardus prompts again. If either set shrinks, Kardus does not prompt again.
 - **No automatic approval in scripted modes:** Under `--json` or `kardus-mcp`, unapproved env names or `network.allow` domains fail immediately with exit code `3`.
 - **Literal sidecar env only:** Project sidecar definitions in `services` accept literal `KEY=VALUE` entries only, never bare workstation env names.
+- **Limited sidecars only:** Every sidecar `cpus`, `memory`, and `pids_limit` value must be a finite positive number. A sidecar that sets no limit receives the `defaults` value, and Kardus counts that value toward the host policy caps.
+- **No YAML indirection:** `./kardus.yml` cannot use YAML anchors (`&name`), aliases (`*name`), or merge keys (`<<`). These features can inject keys that the key-by-key audit does not see, so Kardus stops with exit code `3`.
+- **Safe egress and Git names:** Each `network.allow` entry must name one DNS host or one IP address with a port. Kardus rejects wildcards and CIDR ranges. `sync.branch_prefix` accepts only letters, digits, `.`, `_`, `-`, and `/`, so a prefix cannot change the fetch refspec.
 - **No privilege escalation fields:** Project and local manifests cannot set privileged mode, host namespaces, host bind mounts, or extra capabilities.
 - **Strict policy caps and registry checks:** Combined box and sidecar requests that exceed `host.policy` caps, or images outside `allowed_registries`, fail with exit code `3`.
 - **Container-only hooks:** `on_create` runs strictly inside the box container, never on the workstation or host OS.
