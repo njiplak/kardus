@@ -35,12 +35,17 @@ func (p *Prewarmer) filePath() string {
 	return filepath.Join(p.Paths.StateHome, "kardus", "prewarm.json")
 }
 
-// Register validates and merges template images into prewarm.json and nudges the pull loop.
-func (p *Prewarmer) Register(images []string) ([]string, error) {
+// Register validates template images and merges them into prewarm.json, or with replace
+// makes them the whole list, then nudges the pull loop. Images pulled earlier stay in
+// local storage.
+func (p *Prewarmer) Register(images []string, replace bool) ([]string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	cur := p.loadLocked()
+	var cur []string
+	if !replace {
+		cur = p.loadLocked()
+	}
 	set := make(map[string]struct{}, len(cur)+len(images))
 	for _, img := range cur {
 		set[img] = struct{}{}

@@ -125,8 +125,9 @@ func (a *app) runHostDaemonInstall(ctx context.Context, hostName string, yes boo
 		return err
 	}
 
-	// Register global template images for background pre-warming if any are configured.
-	var prewarm []string
+	// The global templates of this workstation become the whole pre-warm list, so an image
+	// whose template was removed stops being pulled, and no templates stops pre-warming.
+	prewarm := []string{}
 	for _, t := range global.Templates {
 		if t.Image != nil && *t.Image != "" {
 			prewarm = append(prewarm, *t.Image)
@@ -134,15 +135,16 @@ func (a *app) runHostDaemonInstall(ctx context.Context, hostName string, yes boo
 	}
 	slices.Sort(prewarm)
 	prewarm = slices.Compact(prewarm)
-	if len(prewarm) > 0 {
-		if drpc, derr := a.connect(ctx, hc.SSH, agentOptions{}); derr == nil {
-			var pRes protocol.HostPrewarmResult
-			if drpc.Call(ctx, protocol.MethodHostPrewarm, protocol.HostPrewarmParams{Images: prewarm}, &pRes) == nil {
-				prewarm = pRes.Queued
-			}
-			_ = drpc.Close()
-		}
+	var pRes protocol.HostPrewarmResult
+	drpc, err := a.connect(ctx, hc.SSH, agentOptions{})
+	if err == nil {
+		err = drpc.Call(ctx, protocol.MethodHostPrewarm, protocol.HostPrewarmParams{Images: prewarm, Replace: true}, &pRes)
+		_ = drpc.Close()
 	}
+	if err != nil {
+		a.warnf("the daemon is installed, but the template pre-warm list was not updated: %v", err)
+	}
+	prewarm = pRes.Queued
 
 	res := daemonInstallResult{
 		Host:          hostName,

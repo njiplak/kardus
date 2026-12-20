@@ -33,7 +33,7 @@ The standalone `kardus-mcp` binary runs the Layer 4 MCP stdio server on the work
 
 | Command | Layer | Summary |
 | :--- | :---: | :--- |
-| `kardus host daemon install <name>` | 2 | Install or upgrade the non-root `systemd --user` daemon after confirming which boxes have `idle_timeout > 0`. |
+| `kardus host daemon install <name>` | 2 | Install or upgrade the non-root `systemd --user` daemon after confirming which boxes have `idle_timeout > 0`. Sets the host's template pre-warm list to the images of the `templates` in this workstation's global `kardus.yml`: a removed template stops being pulled, and no templates stops pre-warming. Images pulled earlier stay in local storage. |
 | `kardus snap create <box> <snap> [--force]` | 2 | Save the current filesystem and workspace state of a box as a named snapshot (zero secrets). Refuses an existing name without `--force`, and refuses a workspace link that points outside `/workspace`. |
 | `kardus snap ls <box>` | 2 | List all snapshots stored for a box on its host. |
 | `kardus snap rollback <box> <snap>` | 2 | Restore a box to an earlier saved snapshot. Checks the snapshot archive before any change, and recreates the container when the restore fails. For a declared box, checks trust approval first and writes `/run/kardus/env` again after the restore. |
@@ -162,6 +162,7 @@ Workstation CLI                                    Remote Linux Host (non-root S
 | :--- | :---: | :--- | :--- |
 | `agent.hello` | 1 | `{"cli_version":"0.1.0","protocol":{"min":1,"max":1}}` | `agent_version`, negotiated `protocol`, supported `label_schema`. |
 | `host.info` | 1 | `{}` | OS ID, release, kernel, arch, Podman version, rootless flag, `subuid` count and overlap status, SELinux mode, `linger`, `cgroups` version and controllers, `inotify` limits, CDI GPU list, running boxes missing firewall rules. |
+| `host.prewarm` | 2 | `{"images":["docker.io/library/node:22"],"replace":true}` | The pre-warm list after the change. Without `replace`, the images are added to the list. The daemon pulls the list in the background when it starts, every 6 hours, and after each change. |
 | `host.stats` | 2 | `{}` | Total and free CPU cores, RAM bytes, disk bytes, GPU count, active box count. |
 | `box.list` | 1 | `{"owner":"ilzam","project":""}` | Array of box records built from OCI labels, live container status, and host state files. |
 | `box.create` | 1 | `scope`, `owner`, `project`, `project_id`, `box`, `image`, `spec_hash`, limits, `gpus`, `shm_size`, `ports`, `services`, `network`. | Derived opaque container ID, resolved image digests (main + sidecars), mapped `127.0.0.1` ports, volume name, network name. |

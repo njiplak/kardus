@@ -234,12 +234,28 @@ func TestStatsCollectorAndPrewarmer(t *testing.T) {
 	}
 
 	pw := &Prewarmer{Paths: xdg.Paths{StateHome: t.TempDir()}, Driver: drv}
-	queued, err := pw.Register([]string{"ghcr.io/ilzam/kardus-base:latest", "alpine:3.20", "alpine:3.20"})
+	queued, err := pw.Register([]string{"ghcr.io/ilzam/kardus-base:latest", "alpine:3.20", "alpine:3.20"}, false)
 	if err != nil || len(queued) != 2 {
 		t.Fatalf("Prewarmer.Register = (%v, %v), want 2 unique images", queued, err)
 	}
 	pw.PullAll(context.Background())
 	if len(drv.PulledImages) != 2 {
 		t.Fatalf("PulledImages = %v, want 2 pulls", drv.PulledImages)
+	}
+
+	// Merging keeps earlier images; replace drops the images of removed templates.
+	if queued, _ = pw.Register([]string{"busybox:1.36"}, false); len(queued) != 3 {
+		t.Fatalf("merge = %v, want 3 images", queued)
+	}
+	if queued, err = pw.Register([]string{"alpine:3.20"}, true); err != nil || len(queued) != 1 || queued[0] != "docker.io/library/alpine:3.20" {
+		t.Fatalf("replace = (%v, %v), want only alpine", queued, err)
+	}
+	if queued, _ = pw.Register(nil, true); len(queued) != 0 {
+		t.Fatalf("replace with no images = %v, want none", queued)
+	}
+	drv.PulledImages = nil
+	pw.PullAll(context.Background())
+	if len(drv.PulledImages) != 0 {
+		t.Fatalf("an emptied pre-warm list still pulled %v", drv.PulledImages)
 	}
 }

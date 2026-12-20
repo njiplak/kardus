@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -219,5 +220,39 @@ func TestSnapRmAndRmSnapshots(t *testing.T) {
 	out = e.mustRun(e.projectArgs("rm", "dev", "--snapshots", "--json")...)
 	if !strings.Contains(out, `"again"`) || !strings.Contains(out, `"kept_snapshots": []`) {
 		t.Fatalf("rm --snapshots = %s", out)
+	}
+}
+
+// daemon install makes the global templates the whole pre-warm list on the host.
+func TestDaemonInstallReplacesPrewarmList(t *testing.T) {
+	e := newSliceEnv(t)
+	e.addHost()
+	base, err := os.ReadFile(e.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prewarmFile := filepath.Join(e.dir, "hoststate", "kardus", "prewarm.json")
+	install := func(templates string) (string, string) {
+		t.Helper()
+		if err := os.WriteFile(e.cfg, append(append([]byte{}, base...), templates...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := e.mustRun("host", "daemon", "install", "vps", "--yes", "--json")
+		list, _ := os.ReadFile(prewarmFile)
+		return out, string(list)
+	}
+
+	out, list := install("templates:\n  tiny:\n    image: docker.io/library/busybox:1.36.1\n  web:\n    image: docker.io/library/nginx:1.27\n")
+	if !strings.Contains(out, "busybox:1.36.1") || !strings.Contains(list, "busybox:1.36.1") || !strings.Contains(list, "nginx:1.27") {
+		t.Fatalf("first install: out=%s list=%s", out, list)
+	}
+	// Removing a template stops its pre-warming; removing all templates empties the list.
+	_, list = install("templates:\n  tiny:\n    image: docker.io/library/busybox:1.36.1\n")
+	if !strings.Contains(list, "busybox:1.36.1") || strings.Contains(list, "nginx") {
+		t.Fatalf("after removing a template: %s", list)
+	}
+	out, list = install("")
+	if strings.Contains(list, "busybox") || strings.Contains(out, "prewarm_images") {
+		t.Fatalf("after removing all templates: out=%s list=%s", out, list)
 	}
 }

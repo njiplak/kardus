@@ -88,7 +88,7 @@ func (h *Handler) Handle(ctx context.Context, method string, raw json.RawMessage
 		if h.Prewarmer == nil {
 			return nil, spec.PrerequisiteError("template pre-warming requires the Layer 2 host daemon", nil)
 		}
-		queued, err := h.Prewarmer.Register(p.Images)
+		queued, err := h.Prewarmer.Register(p.Images, p.Replace)
 		if err != nil {
 			return nil, err
 		}

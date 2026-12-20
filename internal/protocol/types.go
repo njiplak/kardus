@@ -47,6 +47,10 @@ type HostStats struct {
 // HostPrewarmParams registers template images for background pulling by the Layer 2 daemon.
 type HostPrewarmParams struct {
 	Images []string `json:"images"`
+	// Replace makes Images the whole pre-warm list, so images of removed templates stop
+	// being pulled. Without it, Images are added to the list. It is omitted when false,
+	// so older host agents with strict decoding still accept plain requests.
+	Replace bool `json:"replace,omitempty"`
 }
 
 // HostPrewarmResult reports how many images were queued for template pre-warming.
