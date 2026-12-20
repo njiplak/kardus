@@ -200,6 +200,13 @@ NOTE: With `sync.mode: git` (`git-remote-kardus`), the workstation pushes and fe
 Developers add `kardus.local.yml` to `.gitignore`.
 It lets each developer pin a project box to a personal host or load a local `.env` file without changing the shared `./kardus.yml`.
 
+A repository can ship its own `kardus.local.yml`, so Kardus does not trust the file automatically:
+
+- Kardus refuses a `kardus.local.yml` that Git tracks, with exit code `3`.
+- When the file sets a field of a box, `kardus up` and `kardus sh` show the fields and ask for approval.
+- Kardus stores the SHA-256 of the approved file content in `trust.json` and asks again after each change.
+- Under `--json`, an unapproved file fails with exit code `3`.
+
 ```yaml
 version: 1
 
@@ -312,7 +319,7 @@ Kardus enforces strict parse-time rules on every `./kardus.yml` (each rule must 
 
 - **No global sections in project files:** If `./kardus.yml` contains `owner`, `hosts`, `defaults`, or `mcp`, Kardus stops with exit code `3`.
 - **No personal host pinning in project files:** `./kardus.yml` cannot set `boxes.<name>.host`. Shared manifests select hosts through `need` tags, while personal pinning lives in `./kardus.local.yml`.
-- **No secret file theft:** `./kardus.yml` cannot set `env_file` (which can point at `~/.aws/credentials` or `/etc/passwd`). Only global config and `./kardus.local.yml` can set `env_file`.
+- **No secret file theft:** `./kardus.yml` cannot set `env_file` (which can point at `~/.aws/credentials` or `/etc/passwd`). Only global config and `./kardus.local.yml` can set `env_file`. Kardus refuses a Git-tracked `./kardus.local.yml` and asks for approval of each new local file content.
 - **No loosening of network rules:** `./kardus.yml` can only tighten `network.mode` (`bridge` to `restricted` to `none`). Project manifests cannot set `block_metadata: false` or `block_private: false`.
 - **Content-keyed trust approval:** When `./kardus.yml` lists bare env names or `network.allow` domains, Kardus asks for approval. Kardus stores the approval in `$XDG_STATE_HOME/kardus/trust.json`. The key is the repository path plus the sorted env names and sorted `network.allow` domains. If either set grows after a `git pull`, Kardus prompts again. If either set shrinks, Kardus does not prompt again.
 - **No automatic approval in scripted modes:** Under `--json` or `kardus-mcp`, unapproved env names or `network.allow` domains fail immediately with exit code `3`.

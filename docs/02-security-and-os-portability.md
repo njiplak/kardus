@@ -155,13 +155,17 @@ Every identifier must match strict character checks before SSH runs:
 ### 7.2 Safe Tar Extraction for `sync pull`
 
 A semi-trusted box controls all bytes streamed during `kardus sync pull`.
-To prevent path traversal and symlink escapes onto the workstation, the CLI enforces five mandatory extraction rules:
+To prevent path traversal and symlink escapes onto the workstation, the CLI enforces six mandatory extraction rules:
 
 1. Reject any tar entry with an absolute path or any `..` path component.
 2. Never follow symlinks during extraction.
-3. Skip any symlink whose resolved target escapes the destination directory.
+3. Skip any symlink whose resolved target escapes the destination directory. Resolve the target one link at a time through the links that already exist, and refuse a `..` component after a name.
 4. Read box files through runtime `exec` inside the container, never by reading host volume paths directly.
 5. Confine all workstation file writes with Go `os.Root`, and cover the tar reader with Go fuzz tests.
+6. Skip version control metadata (`.git`, `.hg`), every `kardus.local.yml`, and the root `kardus.yml`. Compare these names without case. Git configuration and hooks run code on the workstation.
+
+Tar sync to the box (`kardus sync push` and `push-on-up`) never sends `kardus.local.yml` or the box `env_file`.
+Secrets reach a box only through `/run/kardus/env`.
 
 ### 7.3 Untrusted Git Server Precautions (`sync.mode: git`)
 

@@ -20,9 +20,9 @@ The standalone `kardus-mcp` binary runs the Layer 4 MCP stdio server on the work
 | `kardus sync push [box]` | Stream build artifacts or files into `/workspace` (tar mode only, use `git push` for source code). |
 | `kardus sync pull [box] [path]` | Copy build artifacts from `/workspace` to the workstation under strict `os.Root` safety rules. |
 | `kardus expose [box] <port>` | Open an encrypted local SSH tunnel (`127.0.0.1:<local>`) to a box port. |
-| `kardus ls [--all]` | Query configured hosts and list box status, host, `project_id`, uptime, digest, and ports. |
+| `kardus ls [--all]` | Query configured hosts and list box status, host, project, uptime, digest, and ports. `--all` adds a `PROJECT_ID` column and does not read the project manifest. |
 | `kardus stop [box]` | Stop a running box container and its sidecars while keeping `/workspace`. |
-| `kardus rm [box] [--volumes]` | Remove a box container, its dedicated network, and sidecars (plus `/workspace` with `--volumes`). |
+| `kardus rm [box] [--volumes]` | Remove a box container, its dedicated network, and sidecars (plus `/workspace` with `--volumes`). Also removes a network, volume, and state file left without a container. |
 | `kardus doctor` | Check local SSH config, manifest syntax, `git-remote-kardus` helper, and all hosts. |
 | `kardus config explain [box]` | Print the merged box configuration, the manifest that set each field, pending trust approvals, and Layer 1 warnings. |
 | `kardus config schema [global\|project\|local]` | Print the JSON Schema of one manifest kind for editor validation. |
@@ -32,9 +32,9 @@ The standalone `kardus-mcp` binary runs the Layer 4 MCP stdio server on the work
 | Command | Layer | Summary |
 | :--- | :---: | :--- |
 | `kardus host daemon install <name>` | 2 | Install or upgrade the non-root `systemd --user` daemon after confirming which boxes have `idle_timeout > 0`. |
-| `kardus snap create <box> <snap>` | 2 | Save the current filesystem and workspace state of a box as a named snapshot (zero secrets). |
+| `kardus snap create <box> <snap> [--force]` | 2 | Save the current filesystem and workspace state of a box as a named snapshot (zero secrets). Refuses an existing name without `--force`, and refuses a workspace link that points outside `/workspace`. |
 | `kardus snap ls <box>` | 2 | List all snapshots stored for a box on its host. |
-| `kardus snap rollback <box> <snap>` | 2 | Restore a box to an earlier saved snapshot. |
+| `kardus snap rollback <box> <snap>` | 2 | Restore a box to an earlier saved snapshot. Checks the snapshot archive before any change, and recreates the container when the restore fails. |
 | `kardus clone <box> <new-box>` | 2 | Create a new box from an existing box or snapshot. |
 | `kardus expose <box> <port> --public` | 3 | Publish an HTTPS preview URL through Caddy, Tailscale Serve, or a Cloudflare Tunnel. |
 | `kardus sync watch [box]` | 3 | Keep the local directory and remote `/workspace` synchronized in real time. |
