@@ -17,7 +17,9 @@ func newExposeCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "expose [box] <port>",
 		Short: "Open an encrypted local SSH tunnel (127.0.0.1) to a box port",
-		Args:  cobra.RangeArgs(1, 2),
+		Example: `  kardus expose dev 3000             # blocks until Ctrl-C
+  kardus run dev -- curl -fsS localhost:3000/health   # check a service without a tunnel`,
+		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := newApp(flags, ioStreams)
 			if err != nil {
@@ -61,7 +63,7 @@ func (a *app) runExpose(ctx context.Context, boxName string, boxPort, localPort 
 		return err
 	}
 	if loc.rec.Status != "running" {
-		return spec.UsageError(fmt.Sprintf("box %s is %s; run kardus up %s first", bt.box.Identity.Box, loc.rec.Status, bt.box.Identity.Box), nil)
+		return boxNotRunning(bt, loc)
 	}
 	mapped, ok := loc.rec.Ports[strconv.Itoa(boxPort)]
 	if !ok || mapped == "" {
@@ -81,6 +83,15 @@ func (a *app) runExpose(ctx context.Context, boxName string, boxPort, localPort 
 	}
 	if hostIP == "" {
 		hostIP = "127.0.0.1"
+	}
+
+	// ssh would fail on a busy port only after the endpoint was printed, and without the
+	// cause. ssh still checks the bind itself (ExitOnForwardFailure) for a later race.
+	if ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(localPort))); err != nil {
+		return spec.UsageError(fmt.Sprintf("local port 127.0.0.1:%d is not available: %v", localPort, err), nil).
+			WithReason(spec.ReasonPortInUse, "pass --local-port with a free port")
+	} else {
+		_ = ln.Close()
 	}
 
 	target := loc.rpc.Target()

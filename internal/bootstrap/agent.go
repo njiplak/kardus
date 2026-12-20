@@ -153,8 +153,12 @@ func (s AgentSource) download(ctx context.Context, dir, asset string) error {
 }
 
 // Push streams bin to <home>/.local/share/kardus/agent/<ver>/kardus. It checks the
-// remote SHA-256, sets mode 0700, and links the file into place atomically. It never
+// remote SHA-256, sets mode 0755, and links the file into place atomically. It never
 // replaces an existing version (docs/01-architecture.md section 5.1).
+//
+// The version directory stays 0700, so other host users cannot reach the binary. The
+// binary itself is 0755 because boxes bind-mount it at /run/kardus-bin/kardus: under
+// --userns=auto box root is an unmapped subordinate UID that gets only the "other" bits.
 func Push(ctx context.Context, tr transport.Transport, target, home, ver string, bin []byte) error {
 	if !homePattern.MatchString(home) {
 		return spec.PrerequisiteError(fmt.Sprintf("invalid remote home %q", home), nil)
@@ -188,7 +192,7 @@ func Push(ctx context.Context, tr transport.Transport, target, home, ver string,
 	if res, err := run(nil, "ls", "-d", final); err != nil {
 		return err
 	} else if res.ExitCode == 0 {
-		return nil
+		return EnsureAgentExecutable(ctx, tr, target, home, ver)
 	}
 	if res, err := run(nil, "mkdir", "-p", "-m", "0700", dir); err != nil {
 		return err
@@ -214,7 +218,7 @@ func Push(ctx context.Context, tr transport.Transport, target, home, ver string,
 		_, _ = run(nil, "rm", "-f", tmp)
 		return spec.TransportError(fmt.Sprintf("push host agent: SHA-256 mismatch on %s after upload", target), nil)
 	}
-	if res, err := run(nil, "chmod", "0700", tmp); err != nil {
+	if res, err := run(nil, "chmod", "0755", tmp); err != nil {
 		return err
 	} else if res.ExitCode != 0 {
 		return fail("chmod", res)
@@ -228,6 +232,26 @@ func Push(ctx context.Context, tr transport.Transport, target, home, ver string,
 		}
 	}
 	_, _ = run(nil, "rm", "-f", tmp)
+	return nil
+}
+
+// EnsureAgentExecutable sets mode 0755 on the installed host agent binary of version ver.
+// Versions pushed before the 0755 rule are 0700, which box root cannot execute (see Push).
+func EnsureAgentExecutable(ctx context.Context, tr transport.Transport, target, home, ver string) error {
+	if !homePattern.MatchString(home) {
+		return spec.PrerequisiteError(fmt.Sprintf("invalid remote home %q", home), nil)
+	}
+	if err := hostclient.ValidateAgentVersion(ver); err != nil {
+		return err
+	}
+	final := strings.TrimRight(home, "/") + "/" + hostclient.AgentDir + "/" + ver + "/kardus"
+	res, err := transport.Output(ctx, tr, target, []string{"chmod", "0755", final}, nil)
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return spec.TransportError(fmt.Sprintf("chmod host agent on %s failed (exit %d): %s", target, res.ExitCode, strings.TrimSpace(res.Stderr)), nil)
+	}
 	return nil
 }
 

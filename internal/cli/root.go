@@ -28,6 +28,21 @@ type GlobalFlags struct {
 	Host        string
 	JSON        bool
 	Verbose     bool
+	// NonInteractive (KARDUS_NON_INTERACTIVE=1) disables every prompt, as --json does,
+	// while keeping text output.
+	NonInteractive bool
+
+	// warnings collects warning lines under --json; Execute and printJSON emit them.
+	warnings []string
+}
+
+// envBool reports whether environment variable name is set to 1, true, or yes.
+func envBool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
 }
 
 // IO binds standard streams so CLI commands remain testable without process globals.
@@ -46,11 +61,26 @@ func NewRootCmd(ioStreams IO) (*cobra.Command, *GlobalFlags) {
 	if ioStreams.In == nil {
 		ioStreams = defaultIO()
 	}
-	flags := &GlobalFlags{}
+	flags := &GlobalFlags{NonInteractive: envBool("KARDUS_NON_INTERACTIVE")}
 
 	root := &cobra.Command{
-		Use:           "kardus",
-		Short:         "Manage isolated remote Linux container boxes over SSH",
+		Use:   "kardus",
+		Short: "Manage isolated remote Linux container boxes over SSH",
+		Long: `Kardus manages isolated remote Linux container boxes over SSH.
+
+Scripts and AI agents should pass --json (or set KARDUS_JSON=1). Under --json every
+command prints one JSON object on stdout, keeps warnings in its "warnings" field,
+never prompts, and on failure prints {"error": {...}} on stderr with a stable
+"reason", a "hint", and "needs_human". KARDUS_NON_INTERACTIVE=1 disables prompts
+but keeps text output.
+
+Exit codes: 0 ok, 1 error, 2 usage or config, 3 policy or trust (needs the user),
+4 transport, 5 missing prerequisite. kardus run returns the command's own exit code,
+124 on --timeout, 125 when the command cannot start, and 255 when the connection drops.`,
+		Example: `  kardus up dev --json
+  kardus inspect dev --json
+  kardus run dev --timeout 5m -- npm test
+  kardus snap create dev pre-edit`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -63,7 +93,7 @@ func NewRootCmd(ioStreams IO) (*cobra.Command, *GlobalFlags) {
 	pf.StringVar(&flags.ProjectFile, "file", "", "Path to project kardus.yml")
 	pf.BoolVarP(&flags.GlobalOnly, "global", "g", false, "Resolve box names strictly from global boxes")
 	pf.StringVar(&flags.Host, "host", "", "Override host placement for one command")
-	pf.BoolVar(&flags.JSON, "json", false, "Print machine-readable JSON output without interactive prompts")
+	pf.BoolVar(&flags.JSON, "json", envBool("KARDUS_JSON"), "Print machine-readable JSON output without interactive prompts (default from KARDUS_JSON=1)")
 	pf.BoolVarP(&flags.Verbose, "verbose", "v", false, "Print diagnostic logs and SSH transport details")
 
 	root.AddCommand(
@@ -73,6 +103,7 @@ func NewRootCmd(ioStreams IO) (*cobra.Command, *GlobalFlags) {
 		newUpCmd(flags, ioStreams),
 		newShCmd(flags, ioStreams),
 		newRunCmd(flags, ioStreams),
+		newInspectCmd(flags, ioStreams),
 		newSyncCmd(flags, ioStreams),
 		newExposeCmd(flags, ioStreams),
 		newLsCmd(flags, ioStreams),
@@ -120,9 +151,17 @@ func Execute(ctx context.Context, args []string, ioStreams IO) int {
 	}
 	if flags.JSON {
 		payload := map[string]any{"error": se}
-		_ = json.NewEncoder(ioStreams.Err).Encode(payload)
+		if len(flags.warnings) > 0 {
+			payload["warnings"] = flags.warnings
+		}
+		enc := json.NewEncoder(ioStreams.Err)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(payload)
 	} else {
 		fmt.Fprintf(ioStreams.Err, "error: %s\n", se.Error())
+		if se.Hint != "" {
+			fmt.Fprintf(ioStreams.Err, "hint: %s\n", se.Hint)
+		}
 	}
 	return spec.ExitCode(se)
 }
@@ -285,8 +324,8 @@ boxes:
 func promptOwner(ownerFlag string, flags *GlobalFlags, ioStreams IO) (string, error) {
 	owner := strings.TrimSpace(ownerFlag)
 	if owner == "" {
-		if flags.JSON {
-			return "", spec.UsageError("global owner is unset; pass --owner in --json mode", nil)
+		if flags.JSON || flags.NonInteractive {
+			return "", spec.UsageError("global owner is unset; pass --owner in --json or KARDUS_NON_INTERACTIVE mode", nil)
 		}
 		if f, ok := ioStreams.In.(*os.File); ok && !term.IsTerminal(int(f.Fd())) {
 			return "", spec.UsageError("global owner is unset and stdin is not a terminal; pass --owner", nil)

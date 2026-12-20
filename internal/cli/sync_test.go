@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	"ilzam.dev/kardus/internal/config"
@@ -125,6 +124,7 @@ func TestSyncPullSkipsProtectedWorkstationPaths(t *testing.T) {
 	var res struct {
 		Files        int      `json:"files"`
 		SkippedPaths []string `json:"skipped_paths"`
+		Warnings     []string `json:"warnings"`
 	}
 	if err := json.Unmarshal([]byte(out), &res); err != nil {
 		t.Fatalf("decode %q: %v", out, err)
@@ -132,8 +132,9 @@ func TestSyncPullSkipsProtectedWorkstationPaths(t *testing.T) {
 	if res.Files != 1 || !slices.Equal(res.SkippedPaths, []string{".git", "kardus.local.yml"}) {
 		t.Fatalf("sync pull result = %+v", res)
 	}
-	if !strings.Contains(errOut, `skipped protected workstation path ".git"`) {
-		t.Fatalf("stderr missing protected path warning: %s", errOut)
+	// Under --json the warning is part of the result, and stderr stays empty.
+	if !slices.Contains(res.Warnings, `skipped protected workstation path ".git" during sync pull`) || errOut != "" {
+		t.Fatalf("protected path warning: warnings=%q stderr=%q", res.Warnings, errOut)
 	}
 	if got, _ := os.ReadFile(filepath.Join(dest, ".git", "config")); !bytes.Equal(got, []byte("[core]\n")) {
 		t.Fatalf("workstation .git/config was overwritten: %q", got)

@@ -29,6 +29,7 @@ const (
 	MethodBoxStateUpdate  = "box.state.update"
 	MethodBoxSnapshot     = "box.snapshot"
 	MethodBoxSnapshotList = "box.snapshot.list"
+	MethodBoxSnapshotRm   = "box.snapshot.remove"
 	MethodBoxRollback     = "box.rollback"
 	MethodBoxClone        = "box.clone"
 )

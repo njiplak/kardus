@@ -151,7 +151,8 @@ func (FileLoader) Load(opts LoadOptions) (*LoadedConfig, error) {
 
 		if disc.LocalFile != "" {
 			if gitTracks(disc.LocalFile) {
-				return nil, spec.PolicyError(fmt.Sprintf("%s is tracked by git; kardus.local.yml must be a personal untracked file (run git rm --cached kardus.local.yml and add it to .gitignore)", disc.LocalFile), nil)
+				return nil, spec.PolicyError(fmt.Sprintf("%s is tracked by git; kardus.local.yml must be a personal untracked file (run git rm --cached kardus.local.yml and add it to .gitignore)", disc.LocalFile), nil).
+					WithReason(spec.ReasonPolicyDenied, "ask the user to untrack kardus.local.yml: git rm --cached kardus.local.yml")
 			}
 			localData, err := os.ReadFile(disc.LocalFile)
 			if err != nil {

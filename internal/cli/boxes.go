@@ -163,15 +163,17 @@ func (a *app) requireExisting(ctx context.Context, bt *boxTarget, p *pool) (*loc
 		// A mistyped name probes every host. An unreachable host must not turn a usage
 		// error (exit 2) into a transport error (exit 4).
 		if bt.dynamic && bt.unknownErr != nil && spec.ExitCode(err) == spec.ExitTransport {
-			return nil, spec.UsageError(fmt.Sprintf("%v (not every host answered: %v)", bt.unknownErr, err), nil)
+			return nil, spec.UsageError(fmt.Sprintf("%v (not every host answered: %v)", bt.unknownErr, err), nil).
+				WithReason(spec.ReasonBoxNotFound, "list boxes with: kardus ls --all")
 		}
 		return nil, err
 	}
 	if loc == nil {
 		if bt.dynamic && bt.unknownErr != nil {
-			return nil, bt.unknownErr
+			return nil, spec.UsageError(bt.unknownErr.Error(), nil).WithReason(spec.ReasonBoxNotFound, "list boxes with: kardus ls --all")
 		}
-		return nil, spec.UsageError(fmt.Sprintf("box %q does not exist yet; run kardus up %s", bt.box.Identity.Box, bt.box.Identity.Box), nil)
+		return nil, spec.UsageError(fmt.Sprintf("box %q does not exist yet; run kardus up %s", bt.box.Identity.Box, bt.box.Identity.Box), nil).
+			WithReason(spec.ReasonBoxNotFound, "run: kardus up "+bt.box.Identity.Box)
 	}
 	if bt.dynamic && loc.rec.State != nil && len(loc.rec.State.CreateParams) > 0 {
 		// Use the workdir and shell the box was created with (for a clone, its source's).
@@ -182,6 +184,12 @@ func (a *app) requireExisting(ctx context.Context, bt *boxTarget, p *pool) (*loc
 		}
 	}
 	return loc, nil
+}
+
+// boxNotRunning is the error of commands that need a running box.
+func boxNotRunning(bt *boxTarget, loc *located) error {
+	return spec.UsageError(fmt.Sprintf("box %s is %s; run kardus up %s first", bt.box.Identity.Box, loc.rec.Status, bt.box.Identity.Box), nil).
+		WithReason(spec.ReasonBoxStopped, "run: kardus up "+bt.box.Identity.Box)
 }
 
 // findDeclaredOrDynamic is findExisting, plus the global scope for a dynamic project name.
@@ -242,6 +250,48 @@ func (a *app) ensureTrust(req config.TrustRequirements) error {
 		return spec.PolicyError("project trust approval declined", nil)
 	}
 	return ts.Approve(req)
+}
+
+// trustPending reports whether req needs an approval that kardus up would ask for. It
+// never prompts.
+func (a *app) trustPending(req config.TrustRequirements) (bool, error) {
+	if len(req.EnvNames) == 0 && len(req.NetworkAllow) == 0 && req.LocalSHA256 == "" {
+		return false, nil
+	}
+	ts, err := config.LoadTrustStore(a.paths.TrustStoreFile())
+	if err != nil {
+		return false, err
+	}
+	missingEnv, missingAllow := ts.Check(req)
+	return len(missingEnv) > 0 || len(missingAllow) > 0 || ts.LocalPending(req), nil
+}
+
+// missingEnv lists the bare env names of a box that the workstation does not set.
+func missingEnv(box *config.ResolvedBox) []string {
+	out := []string{}
+	for _, b := range box.Env {
+		if _, ok := os.LookupEnv(b.Key); !b.HasValue && !ok {
+			out = append(out, b.Key)
+		}
+	}
+	return out
+}
+
+// declaredEnv checks trust and resolves /run/kardus/env lines for a command that
+// recreates a box container (rollback, clone), whose tmpfs then starts empty. Call it
+// before the host changes anything, so a trust refusal leaves the box as it was. A
+// dynamic box has no env config, like kardus sh on it, so ok is false.
+func (a *app) declaredEnv(bt *boxTarget) (lines []string, ok bool, err error) {
+	if bt.dynamic {
+		return nil, false, nil
+	}
+	if err := a.ensureTrust(bt.box.Trust); err != nil {
+		return nil, false, err
+	}
+	if lines, err = a.collectEnv(bt); err != nil {
+		return nil, false, err
+	}
+	return lines, true, nil
 }
 
 // collectEnv resolves the box env into validated KEY=VALUE lines for /run/kardus/env.

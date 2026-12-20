@@ -41,10 +41,12 @@ type RPCError struct {
 	Data    *ErrorData `json:"data,omitempty"`
 }
 
-// ErrorData carries the Kardus exit code and category across the wire.
+// ErrorData carries the Kardus exit code, category, reason, and hint across the wire.
 type ErrorData struct {
 	ExitCode int    `json:"exit_code"`
 	Category string `json:"category"`
+	Reason   string `json:"reason,omitempty"`
+	Hint     string `json:"hint,omitempty"`
 }
 
 func (e *RPCError) Error() string { return e.Message }
@@ -57,7 +59,7 @@ func ErrorFromSpec(err error) *RPCError {
 		return &RPCError{
 			Code:    CodeKardusError,
 			Message: se.Error(),
-			Data:    &ErrorData{ExitCode: se.Code, Category: se.Category},
+			Data:    &ErrorData{ExitCode: se.Code, Category: se.Category, Reason: se.Reason, Hint: se.Hint},
 		}
 	}
 	return &RPCError{
@@ -70,7 +72,7 @@ func ErrorFromSpec(err error) *RPCError {
 // ToSpecError converts a JSON-RPC error object received by the CLI back into a spec.Error.
 func (e *RPCError) ToSpecError() *spec.Error {
 	if e.Data != nil && e.Data.ExitCode != 0 {
-		return &spec.Error{Code: e.Data.ExitCode, Category: e.Data.Category, Message: e.Message}
+		return &spec.Error{Code: e.Data.ExitCode, Category: e.Data.Category, Message: e.Message, Reason: e.Data.Reason, Hint: e.Data.Hint}
 	}
 	switch e.Code {
 	case CodeInvalidParams, CodeInvalidRequest, CodeMethodNotFound, CodeParseError:

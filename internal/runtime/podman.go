@@ -208,7 +208,7 @@ func (p *Podman) Create(ctx context.Context, req protocol.BoxCreateParams) (prot
 	createdNet := false
 	cleanup := func() {
 		for _, c := range created {
-			_, _ = p.run(context.WithoutCancel(ctx), "rm", "--force", "--ignore", c)
+			_, _ = p.run(context.WithoutCancel(ctx), "rm", "--force", "--ignore", "--volumes", c)
 		}
 		if createdNet {
 			_, _ = p.run(context.WithoutCancel(ctx), "network", "rm", "--force", netName)
@@ -742,7 +742,10 @@ func (p *Podman) Stop(ctx context.Context, id string, timeoutSec int) error {
 	return nil
 }
 
-// Remove removes the main container, sidecars, optional proxy, box network, and optionally the volume.
+// Remove removes the main container, sidecars, optional proxy, box network, and optionally the
+// /workspace volume. "--volumes" removes the anonymous volumes of image VOLUME paths (such as
+// redis /data): a new container never gets them back, so they would only fill the disk.
+// It never removes a named volume such as /workspace.
 func (p *Podman) Remove(ctx context.Context, id string, removeVolume bool) error {
 	svcs, err := p.sidecars(ctx, id)
 	if err != nil {
@@ -753,11 +756,13 @@ func (p *Podman) Remove(ctx context.Context, id string, removeVolume bool) error
 	if ok, err := p.exists(ctx, "container", proxyName); err == nil && ok {
 		targets = append(targets, proxyName)
 	}
+	image, imageRef := p.containerImage(ctx, id)
 	for _, name := range targets {
-		if _, err := p.run(ctx, "rm", "--force", "--ignore", "--time", "10", name); err != nil {
+		if _, err := p.run(ctx, "rm", "--force", "--ignore", "--volumes", "--time", "10", name); err != nil {
 			return spec.PrerequisiteError(fmt.Sprintf("podman rm %s", name), err)
 		}
 	}
+	p.releaseImage(ctx, image, imageRef)
 	if ok, err := p.exists(ctx, "network", networkFor(id)); err == nil && ok {
 		if _, err := p.run(ctx, "network", "rm", "--force", networkFor(id)); err != nil {
 			return spec.PrerequisiteError("remove box network", err)
@@ -892,8 +897,7 @@ func (p *Podman) Exec(ctx context.Context, id string, o ExecOptions) (int, error
 
 // stopTagged stops the box processes tagged with token. It re-executes the agent under
 // "podman unshare": the host user can signal box processes but cannot read their
-// /proc/<pid>/environ, while root in the rootless user namespace can. (The agent binary
-// mounted in a box is not executable for box root under --userns=auto.) It uses its own
+// /proc/<pid>/environ, while root in the rootless user namespace can. It uses its own
 // context because the request context has ended.
 func (p *Podman) stopTagged(token string) {
 	if p.SelfPath == "" {

@@ -21,7 +21,9 @@ func newLsCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ls",
 		Short: "List boxes across configured hosts",
-		Args:  cobra.NoArgs,
+		Example: `  kardus ls
+  kardus ls --all --json`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := newApp(flags, ioStreams)
 			if err != nil {
@@ -173,26 +175,35 @@ func newStopCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return a.runLifecycle(cmd.Context(), firstArg(args), protocol.MethodBoxStop, false)
+			return a.runLifecycle(cmd.Context(), firstArg(args), protocol.MethodBoxStop, removeOptions{})
 		},
 	}
 }
 
+// removeOptions selects what kardus rm deletes besides the containers and network.
+type removeOptions struct {
+	volumes   bool
+	snapshots bool
+}
+
 func newRmCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
-	var volumes bool
+	var o removeOptions
 	cmd := &cobra.Command{
 		Use:   "rm [box]",
 		Short: "Remove a box, its network, and sidecars",
-		Args:  cobra.MaximumNArgs(1),
+		Example: `  kardus rm try2
+  kardus rm try2 --volumes --snapshots   # also delete /workspace and every snapshot`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := newApp(flags, ioStreams)
 			if err != nil {
 				return err
 			}
-			return a.runLifecycle(cmd.Context(), firstArg(args), protocol.MethodBoxRemove, volumes)
+			return a.runLifecycle(cmd.Context(), firstArg(args), protocol.MethodBoxRemove, o)
 		},
 	}
-	cmd.Flags().BoolVar(&volumes, "volumes", false, "Also remove the /workspace volume")
+	cmd.Flags().BoolVar(&o.volumes, "volumes", false, "Also remove the /workspace volume")
+	cmd.Flags().BoolVar(&o.snapshots, "snapshots", false, "Also remove every saved snapshot of the box")
 	return cmd
 }
 
@@ -214,7 +225,7 @@ func (a *app) leftoverHost(ctx context.Context, bt *boxTarget, p *pool, notFound
 	return &located{host: host, rpc: rpc}, nil
 }
 
-func (a *app) runLifecycle(ctx context.Context, name, method string, volumes bool) error {
+func (a *app) runLifecycle(ctx context.Context, name, method string, o removeOptions) error {
 	bt, err := a.resolveExistingBox(name)
 	if err != nil {
 		return err
@@ -228,12 +239,12 @@ func (a *app) runLifecycle(ctx context.Context, name, method string, volumes boo
 	if err != nil {
 		return err
 	}
-	var res protocol.StatusResult
+	var res protocol.BoxRemoveResult
 	switch method {
 	case protocol.MethodBoxStop:
 		err = loc.rpc.Call(ctx, method, protocol.BoxStopParams{ID: bt.id(), TimeoutSec: 10}, &res)
 	case protocol.MethodBoxRemove:
-		err = loc.rpc.Call(ctx, method, protocol.BoxRemoveParams{ID: bt.id(), RemoveVolume: volumes}, &res)
+		err = loc.rpc.Call(ctx, method, protocol.BoxRemoveParams{ID: bt.id(), RemoveVolume: o.volumes, RemoveSnapshots: o.snapshots}, &res)
 		if err == nil {
 			delete(bt.sel.Cache.Entries, bt.box.Identity.Hash())
 			if serr := bt.sel.Cache.Save(); serr != nil {
@@ -244,9 +255,40 @@ func (a *app) runLifecycle(ctx context.Context, name, method string, volumes boo
 	if err != nil {
 		return err
 	}
+	var kept []string
+	if method == protocol.MethodBoxRemove && !o.snapshots {
+		// Snapshots outlive the box and keep using host disk, so say which ones are left.
+		var snaps protocol.BoxSnapshotListResult
+		if loc.rpc.Call(ctx, protocol.MethodBoxSnapshotList, protocol.BoxIDParams{ID: bt.id()}, &snaps) == nil {
+			for _, s := range snaps.Snapshots {
+				kept = append(kept, s.Name)
+			}
+		}
+		if len(kept) > 0 {
+			a.warnf("kept %d snapshot(s) of box %s on %s: %s; they use host disk until removed (kardus rm --snapshots removes them with the box)",
+				len(kept), bt.box.Identity.Box, loc.host, strings.Join(kept, ", "))
+		}
+	}
 	if a.flags.JSON {
-		return a.printJSON(map[string]any{"box": bt.box.Identity.Box, "id": bt.id(), "host": loc.host, "status": res.Status, "volume_removed": volumes && method == protocol.MethodBoxRemove})
+		out := map[string]any{"box": bt.box.Identity.Box, "id": bt.id(), "host": loc.host, "status": res.Status}
+		if method == protocol.MethodBoxRemove {
+			out["volume_removed"] = o.volumes
+			out["removed_snapshots"] = nonNil(res.RemovedSnapshots)
+			out["kept_snapshots"] = nonNil(kept)
+		}
+		return a.printJSON(out)
 	}
 	fmt.Fprintf(a.io.Out, "Box %s (%s) on %s: %s\n", bt.box.Identity.Box, bt.id(), loc.host, res.Status)
+	if len(res.RemovedSnapshots) > 0 {
+		fmt.Fprintf(a.io.Out, "  removed snapshots: %s\n", strings.Join(res.RemovedSnapshots, ", "))
+	}
 	return nil
+}
+
+// nonNil keeps an empty list as [] rather than null in JSON output.
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }

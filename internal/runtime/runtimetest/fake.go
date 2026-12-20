@@ -25,6 +25,8 @@ type Box struct {
 	Snapshots   map[string]protocol.SnapshotRecord
 	Processes   []string
 	TmuxClients int
+	// RolledBackTo is the snapshot whose image the container runs from after a rollback.
+	RolledBackTo string
 }
 
 // ExecCall records one Exec invocation.
@@ -45,6 +47,8 @@ type Driver struct {
 	MissingFirewall []string
 	// PulledImages records PullImage calls.
 	PulledImages []string
+	// Removed keeps the snapshots of removed boxes, which outlive the box like on a host.
+	Removed map[string]map[string]protocol.SnapshotRecord
 }
 
 // New returns an empty fake driver.
@@ -83,6 +87,10 @@ func (d *Driver) Create(ctx context.Context, p protocol.BoxCreateParams) (protoc
 		},
 		Snapshots: map[string]protocol.SnapshotRecord{},
 		Processes: []string{"catatonit", "sleep"},
+	}
+	if snaps, ok := d.Removed[id]; ok {
+		d.Boxes[id].Snapshots = snaps
+		delete(d.Removed, id)
 	}
 	return protocol.BoxCreateResult{
 		ID: id, Runtime: "podman", Rootless: true, ImageDigest: digest, Status: "created",
@@ -125,6 +133,12 @@ func (d *Driver) Stop(ctx context.Context, id string, timeoutSec int) error {
 func (d *Driver) Remove(ctx context.Context, id string, removeVolume bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if b, ok := d.Boxes[id]; ok && len(b.Snapshots) > 0 {
+		if d.Removed == nil {
+			d.Removed = map[string]map[string]protocol.SnapshotRecord{}
+		}
+		d.Removed[id] = b.Snapshots
+	}
 	delete(d.Boxes, id)
 	return nil
 }
@@ -207,7 +221,8 @@ func (d *Driver) Snapshot(ctx context.Context, id, snapName, snapDir string, for
 		b.Snapshots = map[string]protocol.SnapshotRecord{}
 	}
 	if _, ok := b.Snapshots[snapName]; ok && !force {
-		return protocol.SnapshotRecord{}, spec.UsageError(fmt.Sprintf("snapshot %q already exists for box %s; pass --force to replace it", snapName, id), nil)
+		return protocol.SnapshotRecord{}, spec.UsageError(fmt.Sprintf("snapshot %q already exists for box %s; pass --force to replace it", snapName, id), nil).
+			WithReason(spec.ReasonSnapshotExists, "pass --force to replace it, or choose another name")
 	}
 	rec := protocol.SnapshotRecord{
 		SnapshotID: "localhost/kardus-snap-" + strings.TrimPrefix(id, "kardus-") + ":" + snapName,
@@ -222,16 +237,44 @@ func (d *Driver) Snapshot(ctx context.Context, id, snapName, snapDir string, for
 func (d *Driver) ListSnapshots(ctx context.Context, id, snapDir string) ([]protocol.SnapshotRecord, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	b, err := d.box(id)
-	if err != nil {
-		return nil, err
+	snaps := d.Removed[id]
+	if b, ok := d.Boxes[id]; ok {
+		snaps = b.Snapshots
 	}
-	out := make([]protocol.SnapshotRecord, 0, len(b.Snapshots))
-	for _, s := range b.Snapshots {
+	out := make([]protocol.SnapshotRecord, 0, len(snaps))
+	for _, s := range snaps {
 		out = append(out, s)
 	}
 	slices.SortFunc(out, func(a, b protocol.SnapshotRecord) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
+}
+
+func (d *Driver) RemoveSnapshot(ctx context.Context, id, snapName, snapDir string) (protocol.BoxSnapshotRemoveResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	b, err := d.box(id)
+	if err != nil {
+		return protocol.BoxSnapshotRemoveResult{}, err
+	}
+	if _, ok := b.Snapshots[snapName]; !ok {
+		return protocol.BoxSnapshotRemoveResult{}, snapshotNotFound(snapName, id)
+	}
+	delete(b.Snapshots, snapName)
+	return protocol.BoxSnapshotRemoveResult{Name: snapName, ImageInUse: b.RolledBackTo == snapName}, nil
+}
+
+// RemoveSnapshots deletes the snapshots that Remove kept for a removed box.
+func (d *Driver) RemoveSnapshots(ctx context.Context, id, snapDir string) ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	snaps := d.Removed[id]
+	delete(d.Removed, id)
+	var names []string
+	for n := range snaps {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	return names, nil
 }
 
 func (d *Driver) Rollback(ctx context.Context, id, snapName, snapDir string, createReq protocol.BoxCreateParams) (protocol.StatusResult, error) {
@@ -242,8 +285,11 @@ func (d *Driver) Rollback(ctx context.Context, id, snapName, snapDir string, cre
 		return protocol.StatusResult{}, err
 	}
 	if _, ok := b.Snapshots[snapName]; !ok {
-		return protocol.StatusResult{}, spec.UsageError(fmt.Sprintf("snapshot %q not found for box %s", snapName, id), nil)
+		return protocol.StatusResult{}, snapshotNotFound(snapName, id)
 	}
+	// The recreated container starts with an empty /run/kardus tmpfs.
+	b.Env = nil
+	b.RolledBackTo = snapName
 	b.Record.Status = "running"
 	b.Starts++
 	return protocol.StatusResult{ID: id, Status: "running", Ports: b.Record.Ports}, nil
@@ -259,7 +305,7 @@ func (d *Driver) Clone(ctx context.Context, sourceID, snapName, targetBox, snapD
 	if snapName != "" {
 		if _, ok := src.Snapshots[snapName]; !ok {
 			d.mu.Unlock()
-			return protocol.BoxCloneResult{}, spec.UsageError(fmt.Sprintf("snapshot %q not found for box %s", snapName, sourceID), nil)
+			return protocol.BoxCloneResult{}, snapshotNotFound(snapName, sourceID)
 		}
 	}
 	targetParams := src.Params
@@ -302,6 +348,11 @@ func (d *Driver) PullImage(ctx context.Context, ref string) error {
 	defer d.mu.Unlock()
 	d.PulledImages = append(d.PulledImages, ref)
 	return nil
+}
+
+func snapshotNotFound(snapName, id string) error {
+	return spec.UsageError(fmt.Sprintf("snapshot %q not found for box %s", snapName, id), nil).
+		WithReason(spec.ReasonSnapshotNotFound, "list snapshots with: kardus snap ls <box>")
 }
 
 // ExecCalls returns a copy of the recorded Exec calls.

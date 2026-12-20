@@ -2,11 +2,13 @@ package cli
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"ilzam.dev/kardus/internal/config"
 	"ilzam.dev/kardus/internal/protocol"
+	"ilzam.dev/kardus/internal/runtime/runtimetest"
 	"ilzam.dev/kardus/internal/spec"
 	"ilzam.dev/kardus/internal/testhost"
 )
@@ -112,5 +114,110 @@ func TestUpAutoPlacementSelectsLeastLoadedHost(t *testing.T) {
 	}
 	if len(fast.Driver.Boxes) != 1 || len(e.host.Driver.Boxes) != 0 {
 		t.Fatalf("box counts: fast=%d vps=%d", len(fast.Driver.Boxes), len(e.host.Driver.Boxes))
+	}
+}
+
+// Rollback and clone recreate the container, so its /run/kardus/env tmpfs starts empty.
+// kardus run reads that file but never writes it, so these commands write it again.
+func TestRollbackAndDeclaredCloneWriteEnv(t *testing.T) {
+	e := newSliceEnv(t)
+	e.addHost()
+	e.writeProject("version: 1\nproject: payments\nboxes:\n  dev:\n    image: docker.io/library/alpine:3.20\n    env:\n      - APP_ENV=development\n    sync:\n      mode: manual\n  try:\n    image: docker.io/library/alpine:3.20\n    env:\n      - APP_ENV=try\n    sync:\n      mode: manual\n")
+	e.mustRun(e.projectArgs("up", "dev")...)
+	e.mustRun(e.projectArgs("snap", "create", "dev", "pre-edit")...)
+
+	out := e.mustRun(e.projectArgs("snap", "rollback", "dev", "pre-edit", "--json")...)
+	if !strings.Contains(out, `"env_written": true`) {
+		t.Fatalf("snap rollback = %s", out)
+	}
+	var dev, try, other *runtimetest.Box
+	for _, b := range e.host.Driver.Boxes {
+		if b.Record.Box == "dev" {
+			dev = b
+		}
+	}
+	if dev == nil || !slices.Equal(dev.Env, []string{"APP_ENV=development"}) {
+		t.Fatalf("env after rollback = %+v", dev)
+	}
+
+	// A declared clone target gets its own env; an undeclared clone gets none.
+	out = e.mustRun(e.projectArgs("clone", "dev", "try", "--json")...)
+	if !strings.Contains(out, `"env_written": true`) {
+		t.Fatalf("declared clone = %s", out)
+	}
+	out = e.mustRun(e.projectArgs("clone", "dev", "scratch", "--json")...)
+	if !strings.Contains(out, `"env_written": false`) {
+		t.Fatalf("undeclared clone = %s", out)
+	}
+	for _, b := range e.host.Driver.Boxes {
+		switch b.Record.Box {
+		case "try":
+			try = b
+		case "scratch":
+			other = b
+		}
+	}
+	if try == nil || !slices.Equal(try.Env, []string{"APP_ENV=try"}) || other == nil || len(other.Env) != 0 {
+		t.Fatalf("clone env: try=%+v scratch=%+v", try, other)
+	}
+}
+
+// A trust refusal stops rollback before the host changes the box.
+func TestRollbackChecksTrustFirst(t *testing.T) {
+	e := newSliceEnv(t)
+	e.addHost()
+	e.writeProject("version: 1\nboxes:\n  dev:\n    image: docker.io/library/alpine:3.20\n    sync:\n      mode: manual\n")
+	e.mustRun(e.projectArgs("up")...)
+	e.mustRun(e.projectArgs("snap", "create", "dev", "pre-edit")...)
+	starts := 0
+	for _, b := range e.host.Driver.Boxes {
+		starts = b.Starts
+	}
+
+	// A git pull adds a bare env name that needs approval.
+	e.writeProject("version: 1\nboxes:\n  dev:\n    image: docker.io/library/alpine:3.20\n    env:\n      - SECRET_TOKEN\n    sync:\n      mode: manual\n")
+	if code, _, errOut := e.run(e.projectArgs("snap", "rollback", "dev", "pre-edit", "--json")...); code != spec.ExitPolicyTrust {
+		t.Fatalf("rollback without trust: code=%d err=%q", code, errOut)
+	}
+	for _, b := range e.host.Driver.Boxes {
+		if b.Starts != starts {
+			t.Fatal("box was rolled back although trust approval failed")
+		}
+	}
+}
+
+func TestSnapRmAndRmSnapshots(t *testing.T) {
+	e := newSliceEnv(t)
+	e.addHost()
+	e.writeProject("version: 1\nboxes:\n  dev:\n    image: docker.io/library/alpine:3.20\n    sync:\n      mode: manual\n")
+	e.mustRun(e.projectArgs("up")...)
+	for _, n := range []string{"pre-edit", "base", "keep"} {
+		e.mustRun(e.projectArgs("snap", "create", "dev", n)...)
+	}
+
+	// The agent loop: roll back, then remove the snapshot the box now runs from.
+	e.mustRun(e.projectArgs("snap", "rollback", "dev", "pre-edit")...)
+	out := e.mustRun(e.projectArgs("snap", "rm", "dev", "pre-edit", "--json")...)
+	if !strings.Contains(out, `"image_in_use": true`) {
+		t.Fatalf("snap rm = %s", out)
+	}
+	out = e.mustRun(e.projectArgs("snap", "rm", "dev", "base")...)
+	if !strings.Contains(out, "Removed snapshot base") || strings.Contains(out, "still runs") {
+		t.Fatalf("snap rm = %s", out)
+	}
+	if code, _, _ := e.run(e.projectArgs("snap", "rm", "dev", "base")...); code != spec.ExitUsageConfig {
+		t.Fatalf("snap rm of a missing snapshot exit = %d", code)
+	}
+
+	// kardus rm names the snapshots it keeps; --snapshots removes them.
+	code, out, errOut := e.run(e.projectArgs("rm", "dev", "--json")...)
+	if code != 0 || !strings.Contains(out, `"kept_snapshots": [`) || !strings.Contains(out, `"keep"`) {
+		t.Fatalf("rm: code=%d out=%s err=%s", code, out, errOut)
+	}
+	e.mustRun(e.projectArgs("up")...)
+	e.mustRun(e.projectArgs("snap", "create", "dev", "again")...)
+	out = e.mustRun(e.projectArgs("rm", "dev", "--snapshots", "--json")...)
+	if !strings.Contains(out, `"again"`) || !strings.Contains(out, `"kept_snapshots": []`) {
+		t.Fatalf("rm --snapshots = %s", out)
 	}
 }

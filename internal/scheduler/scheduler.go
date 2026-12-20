@@ -201,9 +201,10 @@ func (s *Selector) Remember(box *config.ResolvedBox, host string) error {
 	return s.Cache.Save()
 }
 
-// Locate asks every candidate host whether the box already exists. It refuses (exit 4)
+// Locate asks every candidate host whether the box already exists. It fails (exit 4)
 // when any candidate does not answer, so kardus up never creates a duplicate box
-// (docs/03-config-kardus-yml.md section 8.2).
+// (docs/03-config-kardus-yml.md section 8.2). Callers that create boxes add that
+// reason to the error themselves.
 func Locate(ctx context.Context, candidates []string, exists func(ctx context.Context, host string) (bool, error)) (string, bool, error) {
 	var unreachable []string
 	for _, h := range candidates {
@@ -220,7 +221,8 @@ func Locate(ctx context.Context, candidates []string, exists func(ctx context.Co
 		}
 	}
 	if len(unreachable) > 0 {
-		return "", false, spec.TransportError(fmt.Sprintf("matching host %s did not answer; refusing to create a possible duplicate box (pass --host to choose explicitly)", strings.Join(unreachable, ", ")), nil)
+		return "", false, spec.TransportError(fmt.Sprintf("matching host %s did not answer (pass --host to choose explicitly)", strings.Join(unreachable, ", ")), nil).
+			WithReason(spec.ReasonHostUnreachable, "pass --host <name> to skip the search, or run: kardus host check")
 	}
 	return "", false, nil
 }

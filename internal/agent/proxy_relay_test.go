@@ -215,3 +215,56 @@ func TestSSHRelayRoundTripAndCleanup(t *testing.T) {
 	<-boxDone
 	<-hostDone
 }
+
+// busybox wget half-closes its side after it sends the request. net/http then cancels
+// the request context, which must not abort the upstream lookup and dial.
+func TestEgressProxyServesClientThatHalfCloses(t *testing.T) {
+	p, err := NewEgressProxy(ProxySpec{Allow: []string{"allowed.example:80", "allowed.example:443"}, BlockMetadata: true, BlockPrivate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.lookupIP = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+	}
+	p.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			if req, err := http.ReadRequest(bufio.NewReader(c2)); err == nil {
+				_ = req.Body.Close()
+			}
+			_, _ = io.WriteString(c2, "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nok-from-upstream")
+		}()
+		return c1, nil
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: p}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	for _, request := range []string{
+		"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
+		"CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n",
+	} {
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(conn, request)
+		_ = conn.(*net.TCPConn).CloseWrite()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		status, err := bufio.NewReader(conn).ReadString('\n')
+		_ = conn.Close()
+		if err != nil || !strings.Contains(status, " 200 ") {
+			t.Fatalf("%q after half-close: status=%q err=%v", strings.Fields(request)[0], status, err)
+		}
+	}
+}

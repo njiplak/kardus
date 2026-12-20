@@ -175,6 +175,9 @@ type BoxStopParams struct {
 type BoxRemoveParams struct {
 	ID           string `json:"id"`
 	RemoveVolume bool   `json:"remove_volume"`
+	// RemoveSnapshots also deletes every saved snapshot of the box. It is omitted when
+	// false, so older host agents with strict decoding still accept plain requests.
+	RemoveSnapshots bool `json:"remove_snapshots,omitempty"`
 }
 
 // BoxStateUpdateParams updates mutable host state (docs/04-cli-and-host-protocol.md section 5.3).
@@ -190,6 +193,13 @@ type StatusResult struct {
 	ID     string            `json:"id"`
 	Status string            `json:"status"`
 	Ports  map[string]string `json:"ports,omitempty"`
+}
+
+// BoxRemoveResult is the box.remove response.
+type BoxRemoveResult struct {
+	StatusResult
+	// RemovedSnapshots names the snapshots deleted because of remove_snapshots.
+	RemovedSnapshots []string `json:"removed_snapshots,omitempty"`
 }
 
 // BoxInspectResult is the box.inspect response. Found is false when no container exists.
@@ -250,6 +260,21 @@ type SnapshotRecord struct {
 // BoxSnapshotListResult is the box.snapshot.list response.
 type BoxSnapshotListResult struct {
 	Snapshots []SnapshotRecord `json:"snapshots"`
+}
+
+// BoxSnapshotRemoveParams is the Layer 2 box.snapshot.remove request.
+type BoxSnapshotRemoveParams struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// BoxSnapshotRemoveResult is the box.snapshot.remove response. ImageInUse is true when a
+// container (the box after a rollback, or a clone) still runs from the snapshot image:
+// the name is gone, and the image layers are freed when that container is removed or
+// replaced.
+type BoxSnapshotRemoveResult struct {
+	Name       string `json:"name"`
+	ImageInUse bool   `json:"image_in_use"`
 }
 
 // BoxRollbackParams is the Layer 2 box.rollback request.

@@ -156,6 +156,16 @@ func (p *EgressProxy) dialValidated(ctx context.Context, host, port string) (net
 	return nil, lastErr
 }
 
+// upstreamSetupTimeout bounds the DNS lookup and dial of one proxied request.
+const upstreamSetupTimeout = 30 * time.Second
+
+// upstreamContext detaches upstream setup from client cancellation. A client may
+// half-close its side after it sends the request (busybox wget does), and net/http then
+// cancels r.Context() although the client still waits for the response.
+func upstreamContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), upstreamSetupTimeout)
+}
+
 func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
 		p.handleConnect(w, r)
@@ -170,7 +180,9 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "CONNECT requires host:port", http.StatusBadRequest)
 		return
 	}
-	upstream, err := p.dialValidated(r.Context(), host, port)
+	ctx, cancel := upstreamContext(r)
+	upstream, err := p.dialValidated(ctx, host, port)
+	cancel()
 	if err != nil {
 		status := http.StatusBadGateway
 		if spec.ExitCode(err) == spec.ExitPolicyTrust {
@@ -233,7 +245,9 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	outReq := r.Clone(r.Context())
+	// The request context also governs the response body, so it gets no overall timeout:
+	// the dialer and ResponseHeaderTimeout bound the setup (see upstreamContext).
+	outReq := r.Clone(context.WithoutCancel(r.Context()))
 	outReq.RequestURI = ""
 	stripHopHeaders(outReq.Header)
 

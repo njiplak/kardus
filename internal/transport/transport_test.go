@@ -82,6 +82,29 @@ func TestSSHCommandLine(t *testing.T) {
 	if err != nil || code != 3 {
 		t.Fatalf("RunTTY = %d, %v", code, err)
 	}
+	// Agent forwarding needs its own connection: a ControlMaster opened without -A ignores
+	// -A on a multiplexed session.
+	var out strings.Builder
+	if _, err := s.RunTTY(context.Background(), "homelab", []string{"true"}, TTYOptions{ForwardAgent: true, Stdout: &out}); err != nil {
+		t.Fatal(err)
+	}
+	fwd := strings.Join(strings.Fields(out.String()), " ")
+	if !strings.Contains(fwd, "-o ControlMaster=no -o ControlPath=none") || strings.Contains(fwd, "ControlMaster=auto") || !strings.Contains(fwd, "-t -A") {
+		t.Fatalf("forward-agent ssh argv = %q", fwd)
+	}
+	// A tunnel owns its listener only on its own connection (not through the ControlMaster).
+	argvFile := filepath.Join(dir, "tunnel-argv")
+	tunnel := &SSH{Binary: filepath.Join(dir, "ssh-tunnel"), ControlPath: s.ControlPath}
+	if err := os.WriteFile(tunnel.Binary, []byte("#!/bin/sh\nprintf '%s ' \"$@\" > "+argvFile+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := tunnel.ForwardLocal(context.Background(), "homelab", TunnelOptions{LocalPort: 18080, RemotePort: 38565}); err != nil {
+		t.Fatal(err)
+	}
+	argv, _ := os.ReadFile(argvFile)
+	if a := string(argv); !strings.Contains(a, "-o ControlMaster=no -o ControlPath=none") || strings.Contains(a, "ControlMaster=auto") || !strings.Contains(a, "-L 127.0.0.1:18080:127.0.0.1:38565") {
+		t.Fatalf("tunnel ssh argv = %q", a)
+	}
 	if _, err := s.OpenStream(context.Background(), "-oProxyCommand=sh", []string{"true"}, nil); spec.ExitCode(err) != spec.ExitUsageConfig {
 		t.Fatalf("option injection target accepted: %v", err)
 	}

@@ -145,6 +145,18 @@ func (a *app) runHostAdd(ctx context.Context, name, sshTarget string, o hostAddO
 // sudo over a TTY, then probes again (docs/02-security-and-os-portability.md section 2.2).
 func (a *app) fixHost(ctx context.Context, sshTarget string, probe bootstrap.Probe, problems []bootstrap.Problem, run bool) (bootstrap.Probe, error) {
 	cmds, note := bootstrap.Plan(probe)
+	if a.flags.JSON && !run {
+		// Keep stderr to the single JSON error object: the error carries the details.
+		var msgs, lines []string
+		for _, p := range problems {
+			msgs = append(msgs, p.Message)
+		}
+		for _, c := range cmds {
+			lines = append(lines, strings.Join(c, " "))
+		}
+		return probe, spec.PrerequisiteError(fmt.Sprintf("host %s is not ready: %s", sshTarget, strings.Join(msgs, "; ")), nil).
+			WithReason(spec.ReasonHostNotReady, "ask the user to run these commands on the host, or kardus host add --bootstrap: "+strings.Join(lines, "; "))
+	}
 	fmt.Fprintf(a.io.Err, "Host %s is missing prerequisites:\n", sshTarget)
 	fixable := true
 	for _, p := range problems {
@@ -473,8 +485,16 @@ func (a *app) runHostCheck(ctx context.Context, only string, prune bool) error {
 			} else {
 				r.Checks = append([]Check{{Name: "ssh", Status: "pass", Detail: "host agent " + version.Version}}, evaluateHost(info)...)
 			}
+			home, _, hErr := bootstrap.HomeAndArch(ctx, a.tr, sshTarget)
+			if hErr == nil {
+				hErr = bootstrap.EnsureAgentExecutable(ctx, a.tr, sshTarget, home, version.Version)
+			}
+			if hErr != nil {
+				r.Checks = append(r.Checks, Check{Name: "agent-mode", Status: "fail", Detail: hErr.Error()})
+			} else {
+				r.Checks = append(r.Checks, Check{Name: "agent-mode", Status: "pass", Detail: "host agent binary mode 0755"})
+			}
 			if prune {
-				home, _, hErr := bootstrap.HomeAndArch(ctx, a.tr, sshTarget)
 				if hErr != nil {
 					r.Checks = append(r.Checks, Check{Name: "agent-prune", Status: "fail", Detail: hErr.Error()})
 				} else if pruned, pErr := bootstrap.PruneOldAgents(ctx, a.tr, sshTarget, home, version.Version); pErr != nil {

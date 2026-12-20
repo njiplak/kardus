@@ -12,17 +12,19 @@ The standalone `kardus-mcp` binary runs the Layer 4 MCP stdio server on the work
 | `kardus init` | Prompt for `owner` if unset globally, and create a starter `./kardus.yml` in the current directory. |
 | `kardus host add <name> <ssh> [--tags] [--bootstrap]` | Prompt for `owner` on first run, probe a Linux host over SSH, push the versioned host agent, and register the host. |
 | `kardus host ls` | List registered hosts with architecture, Podman version, tags, and reachability. |
-| `kardus host check [name] [--prune]` | Check SSH, Podman `>= 4.9`, `subuid` range and overlaps, `cgroups v2`, `linger`, `inotify`, CDI GPUs, missing firewall rules on running boxes, and optionally remove old host agent versions. |
+| `kardus host check [name] [--prune]` | Check SSH, Podman `>= 4.9`, `subuid` range and overlaps, `cgroups v2`, `linger`, `inotify`, CDI GPUs, missing firewall rules on running boxes, and the host agent binary mode (`0755`, set again when needed). Optionally remove old host agent versions. |
 | `kardus host rm <name>` | Remove a host entry from global config (keeps remote containers unless `--purge` is set). |
 | `kardus up [box] [--recreate] [--retry-hooks] [--allow-unlimited]` | Create or start a box and sidecars, apply firewall rules, detect drift, write `tmpfs` secrets, push Git `HEAD` or tar sync, and run `on_create`. |
+| `kardus up [box] --dry-run` | Print the planned action (`create`, `recreate`, `start`, or `none`), the host (including `auto` scoring), drift, pending trust approval, unset env names, and whether sync and `on_create` would run. Never prompts, never installs a host agent, and changes nothing. |
+| `kardus inspect [box]` | Read-only summary of one box: scope, host, status, image digest, workdir, ports, services, network policy, env names (never values), drift against the manifests, pending trust approval, `idle_timeout`, last activity, and snapshots. A declared box that does not exist reports `"exists": false`. |
 | `kardus sh [box] [--forward-agent]` | Rewrite `tmpfs` secrets, load `/run/kardus/env`, and attach a live terminal to `tmux` (or shell fallback). |
-| `kardus run [box] -- <cmd...>` | Load `/run/kardus/env`, run one command through `agent exec`, and return its exact exit code (`125` on setup error, `255` on mid-run disconnect). |
+| `kardus run [box] [--timeout <dur>] [-w <dir>] [--max-output <bytes>] -- <cmd...>` | Load `/run/kardus/env`, run one command through `agent exec`, and return its exact exit code (`124` on `--timeout`, `125` on setup error, `255` on mid-run disconnect). `-w` takes an absolute path or a path relative to the box `workdir`. See section 6.1 for `--json`. |
 | `kardus sync push [box]` | Stream build artifacts or files into `/workspace` (tar mode only, use `git push` for source code). |
 | `kardus sync pull [box] [path]` | Copy build artifacts from `/workspace` to the workstation under strict `os.Root` safety rules. |
-| `kardus expose [box] <port>` | Open an encrypted local SSH tunnel (`127.0.0.1:<local>`) to a box port. |
+| `kardus expose [box] <port> [--local-port <n>]` | Open an encrypted local SSH tunnel (`127.0.0.1:<local>`) to a box port. The tunnel uses its own SSH connection and stays open until `Ctrl-c`. A busy local port fails at once with reason `port_in_use`. |
 | `kardus ls [--all]` | Query configured hosts and list box status, host, project, uptime, digest, and ports. `--all` adds a `PROJECT_ID` column and does not read the project manifest. |
 | `kardus stop [box]` | Stop a running box container and its sidecars while keeping `/workspace`. |
-| `kardus rm [box] [--volumes]` | Remove a box container, its dedicated network, and sidecars (plus `/workspace` with `--volumes`). Also removes a network, volume, and state file left without a container. |
+| `kardus rm [box] [--volumes] [--snapshots]` | Remove a box container, its dedicated network, and sidecars (plus `/workspace` with `--volumes`, and every saved snapshot with `--snapshots`). Also removes a network, volume, and state file left without a container, and the anonymous volumes of image `VOLUME` paths (such as redis `/data`), which a new container never reuses. Without `--snapshots`, it warns which snapshots stay on the host. Snapshots stay usable when a box with the same identity is created again. |
 | `kardus doctor` | Check local SSH config, manifest syntax, `git-remote-kardus` helper, and all hosts. |
 | `kardus config explain [box]` | Print the merged box configuration, the manifest that set each field, pending trust approvals, and Layer 1 warnings. |
 | `kardus config schema [global\|project\|local]` | Print the JSON Schema of one manifest kind for editor validation. |
@@ -34,8 +36,9 @@ The standalone `kardus-mcp` binary runs the Layer 4 MCP stdio server on the work
 | `kardus host daemon install <name>` | 2 | Install or upgrade the non-root `systemd --user` daemon after confirming which boxes have `idle_timeout > 0`. |
 | `kardus snap create <box> <snap> [--force]` | 2 | Save the current filesystem and workspace state of a box as a named snapshot (zero secrets). Refuses an existing name without `--force`, and refuses a workspace link that points outside `/workspace`. |
 | `kardus snap ls <box>` | 2 | List all snapshots stored for a box on its host. |
-| `kardus snap rollback <box> <snap>` | 2 | Restore a box to an earlier saved snapshot. Checks the snapshot archive before any change, and recreates the container when the restore fails. |
-| `kardus clone <box> <new-box>` | 2 | Create a new box from an existing box or snapshot. |
+| `kardus snap rollback <box> <snap>` | 2 | Restore a box to an earlier saved snapshot. Checks the snapshot archive before any change, and recreates the container when the restore fails. For a declared box, checks trust approval first and writes `/run/kardus/env` again after the restore. |
+| `kardus snap rm <box> <snap>` | 2 | Remove the snapshot image name and its `/workspace` archive. When a container still runs from the image (the box after a rollback to it, or a clone), only the name goes (`"image_in_use": true`), and the host frees the image when that container is rolled back, recreated, or removed. |
+| `kardus clone <box> <new-box> [--snapshot <snap>]` | 2 | Create a new box from an existing box or snapshot. A target box declared in the manifests gets its own `/run/kardus/env`; an undeclared clone starts without env. Removing a clone also removes its private image. |
 | `kardus expose <box> <port> --public` | 3 | Publish an HTTPS preview URL through Caddy, Tailscale Serve, or a Cloudflare Tunnel. |
 | `kardus sync watch [box]` | 3 | Keep the local directory and remote `/workspace` synchronized in real time. |
 | `kardus-mcp` | 4 | Start the standalone MCP stdio server bound by global `mcp.allowed_hosts` and closed `mcp.allowed_actions` guardrails. |
@@ -46,7 +49,8 @@ The standalone `kardus-mcp` binary runs the Layer 4 MCP stdio server on the work
 - `--file <path>`: Use an explicit project manifest path instead of `./kardus.yml`.
 - `--global` (`-g`): Resolve box names strictly from global `boxes`.
 - `--host <name>`: Override host placement for one command.
-- `--json`: Print machine-readable JSON output. Never prompts for env or `network.allow` trust, and exits `3` if unapproved.
+- `--json`: Print machine-readable JSON output. Never prompts for env or `network.allow` trust, and exits `3` if unapproved. Stdout carries one JSON object, and warnings go into its `warnings` field instead of stderr. On failure, stderr carries one `{"error": {...}, "warnings": [...]}` object (section 6.3). `KARDUS_JSON=1` turns `--json` on by default, and `--json=false` turns it off again.
+- `KARDUS_NON_INTERACTIVE=1`: Never prompt, as under `--json`, but keep text output. Kardus also never prompts when stdin is not a terminal.
 - `--verbose` (`-v`): Print diagnostic logs and SSH transport details.
 
 ## 2. Standard Operational Procedures
@@ -94,6 +98,7 @@ On every later `kardus up`, Kardus updates `idle_timeout` in `~/.local/state/kar
 If any `on_create` command fails, Kardus keeps the box, prints the failed command, and lets the user re-run hooks with `kardus up --retry-hooks`.
 If `dev.ilzam.kardus.spec_hash` differs from the current spec, `kardus up` prints the changed fields.
 After confirmation (or with `--recreate`), Kardus recreates the container and keeps `/workspace`.
+Recreating also recreates the sidecars. Data that a sidecar keeps in an image `VOLUME` path (for example the postgres data directory) does not survive, and Kardus deletes those anonymous volumes instead of leaving them on the host disk.
 
 ### 2.4 Expose a Web Server Running Inside a Box
 
@@ -119,7 +124,7 @@ Workstation CLI                                    Remote Linux Host (non-root S
       |--- 4. Verify minisign signature on workstation locally   |
       |--- 5. Stream verified static Linux binary over SSH ----->|
       |       to ~/.local/share/kardus/agent/<ver>/kardus.tmp    |
-      |--- 6. Check SHA-256 + chmod 0700 + atomic mv ----------->|
+      |--- 6. Check SHA-256 + chmod 0755 + atomic mv ----------->|
       |       to ~/.local/share/kardus/agent/<ver>/kardus        |
       |                                                          |
       |--- 7. Launch <ver>/kardus agent stdio ------------------>|
@@ -133,9 +138,10 @@ Workstation CLI                                    Remote Linux Host (non-root S
 
 - **Signature origin check:** Releases include a `minisign` signature. The CLI embeds one public key and checks the signature locally before uploading the binary to any host. Any hash reported by a remote binary is a cache hint only, never a security proof.
 - **No in-place replacement:** Each version installs under `~/.local/share/kardus/agent/<version>/kardus`. Workstations on v0.2 and v0.3 run side by side without replacing each other's binary.
+- **File modes:** The version directory is `0700`, so other host users cannot reach the binary. The binary is `0755`, because boxes bind-mount it at `/run/kardus-bin/kardus` for the `restricted` proxy sidecar and `kardus sh --forward-agent`. Under `--userns=auto`, box root is an unmapped subordinate UID and gets only the "other" permission bits. `kardus host check` sets mode `0755` again on a binary that an older CLI installed with mode `0700`.
 - **Version cleanup:** Running `kardus host check --prune` removes unused older host agent directories on the host.
 - **Offline hosts:** Because the workstation downloads and checks the binary locally, the host VPS or homelab never needs outbound access to GitHub for updates.
-- **Development builds:** A `-dev` build has no embedded public key. It can upload a local binary with `--agent-binary <path>` (or `KARDUS_AGENT_BINARY`) and prints a warning, because it cannot prove the binary origin. Release builds refuse every unsigned binary.
+- **Development builds:** A `-dev` build has no embedded public key. It can upload a local binary with `--agent-binary <path>` (or `KARDUS_AGENT_BINARY`) and prints a warning, because it cannot prove the binary origin. Release builds refuse every unsigned binary. Every development build uses the same version string, so Kardus never replaces the host binary of an earlier development build. To load a new development host agent, remove `~/.local/share/kardus/agent/<version>/` on the host, run `kardus host add` again, and restart the daemon with `kardus host daemon install`.
 - **Alternate SSH config:** Set `KARDUS_SSH_CONFIG` to pass an extra `ssh_config` file (`ssh -F`). The integration tests use it to reach a disposable test host.
 
 ## 4. Wire Protocol for the Host Agent (JSON-RPC 2.0)
@@ -162,11 +168,13 @@ Workstation CLI                                    Remote Linux Host (non-root S
 | `box.env.write` | 1 | `{"id":"kardus-9f8e7d6c5b4a"}` (validated `KEY=VALUE` lines sent over stdin) | Confirmation that `/run/kardus/env` (`0400`, `UID 0`) was updated on `tmpfs`. |
 | `box.start` | 1 | `{"id":"kardus-9f8e7d6c5b4a","idle_timeout":"0"}` | Running status (after `podman init`, namespace firewall rules, and `podman start`) and mapped `127.0.0.1` ports. |
 | `box.stop` | 1 | `{"id":"kardus-9f8e7d6c5b4a","timeout_sec":10}` | Stopped status for box and sidecars. |
-| `box.remove` | 1 | `{"id":"kardus-9f8e7d6c5b4a","remove_volume":false}` | Removed status for container, sidecars, network, and optional volume. |
+| `box.remove` | 1 | `{"id":"kardus-9f8e7d6c5b4a","remove_volume":false,"remove_snapshots":false}` | Removed status for container, sidecars, network, and optional volume, plus `removed_snapshots`. Also removes the private image of a clone and a snapshot image that `box.snapshot.remove` left without a name. |
 | `box.inspect` | 1 | `{"id":"kardus-9f8e7d6c5b4a"}` | Live status, PIDs, memory usage, mapped ports, `spec_hash`, mutable host state. |
 | `box.state.update` | 1 | `{"id":"kardus-9f8e7d6c5b4a","on_create_done":true,"idle_timeout":"45m"}` | Confirmation that the mutable host state file was updated. |
-| `box.snapshot` | 2 | `{"id":"kardus-9f8e7d6c5b4a","name":"before-refactor"}` | Snapshot ID, timestamp, storage driver (`commit`, `btrfs`, `zfs`). |
-| `box.rollback` | 2 | `{"id":"kardus-9f8e7d6c5b4a","name":"before-refactor"}` | Restored box ID and status. |
+| `box.snapshot` | 2 | `{"id":"kardus-9f8e7d6c5b4a","name":"before-refactor"}` | Snapshot ID, timestamp, storage driver (`commit`; the Layer 3 Incus driver adds `btrfs` and `zfs`). |
+| `box.snapshot.list` | 2 | `{"id":"kardus-9f8e7d6c5b4a"}` | Saved snapshots of the box, oldest first. Works without a container. |
+| `box.snapshot.remove` | 2 | `{"id":"kardus-9f8e7d6c5b4a","name":"before-refactor"}` | Snapshot name and `image_in_use`. Works without a container, because snapshots outlive `kardus rm`. |
+| `box.rollback` | 2 | `{"id":"kardus-9f8e7d6c5b4a","name":"before-refactor"}` | Restored box ID and status. Restarts with an empty `/run/kardus/env`, and the CLI writes it again. |
 | `box.clone` | 2 | `{"source":"kardus-9f8e7d6c5b4a","snapshot":"","target_box":"try2"}` | New derived box ID and mapped ports. |
 
 ### 4.3 Example Handshake and Box Creation Messages
@@ -258,8 +266,24 @@ Exit codes stay unambiguous so shell scripts and AI agents never confuse a faile
 ### 6.1 Exit Codes for `kardus run`
 
 - When the remote command finishes, `kardus run` exits with the **exact exit code of the remote command**.
-- When Kardus fails before the remote command starts (SSH failure, invalid config, or policy error), `kardus run` exits with **`125`**. It prints the error category on stderr and in the `--json` error object.
+- When Kardus fails before the remote command starts (SSH failure, invalid config, policy error, or a `workdir` that does not exist in the box), `kardus run` exits with **`125`**. It prints the error category on stderr and in the `--json` error object.
 - When the SSH connection drops while the remote command runs, `kardus run` exits with **`255`** (matching `ssh`). It prints `"remote result unknown"` and the box name on stderr because the remote command may still run inside the box.
+- When `--timeout` expires, `kardus run` closes the SSH stream. The host agent sees the hangup and stops every process tagged with the run's `KARDUS_EXEC_ID` (`SIGTERM`, then `SIGKILL`). `kardus run` exits with **`124`** (matching GNU `timeout`) and reason `command_timed_out`. A remote command that exits `124` by itself also gives `124`, so under `--json` read `timed_out`.
+- With `--json`, `kardus run` captures stdout and stderr and prints one object. `--max-output` (default `262144` bytes) keeps the first and last half of each stream and sets `truncated`:
+
+```json
+{
+  "box": "dev",
+  "host": "kardus-sumopod",
+  "workdir": "/workspace",
+  "exit_code": 0,
+  "timed_out": false,
+  "duration_ms": 1842,
+  "stdout": "...",
+  "stderr": "...",
+  "truncated": false
+}
+```
 
 ### 6.2 Exit Codes for All Other Commands
 
@@ -271,3 +295,31 @@ Exit codes stay unambiguous so shell scripts and AI agents never confuse a faile
 | `3` | Policy or trust error | Project manifest violated global host policy, MCP limits, or lacked env or `network.allow` trust approval. |
 | `4` | Transport error | SSH connection failed, host unreachable, or authentication rejected. |
 | `5` | Host prerequisite error | Podman below `4.9`, missing `cgroups v2` controller, invalid `subuid` range, inactive `linger`, or unimplemented `restricted` proxy sidecar. |
+
+### 6.3 JSON Error Object
+
+Under `--json`, a failed command prints one object on stderr:
+
+```json
+{"error":{"code":2,"category":"usage_or_config","message":"box \"dev\" does not exist yet; run kardus up dev","reason":"box_not_found","hint":"run: kardus up dev"}}
+```
+
+- `message` includes the wrapped cause.
+- `reason` is a stable machine string. Agents branch on it, and Kardus never changes its meaning. It is empty when no specific reason applies, and then `category` is the best signal.
+- `hint` is one next step for the caller.
+- `needs_human` is `true` for every exit code `3`, and for a `kardus run` setup failure caused by one. An agent must stop and ask the user, because only the user can approve trust or change policy. Retrying cannot fix it.
+
+| `reason` | Meaning |
+| :--- | :--- |
+| `box_not_found` | The box does not exist on any matching host, or the name is unknown. |
+| `box_stopped` | The command needs a running box. |
+| `snapshot_not_found` | The box has no snapshot with that name. |
+| `snapshot_exists` | `kardus snap create` without `--force` found an existing name. |
+| `host_unreachable` | A matching host did not answer over SSH. |
+| `host_not_ready` | `kardus host add` found missing host prerequisites. |
+| `agent_not_installed` | A read-only command found no host agent of this version and did not install one. |
+| `trust_approval_required` | The manifests need a trust approval in an interactive terminal. |
+| `policy_denied` | A host policy or manifest rule forbids the request. The user must change the configuration. |
+| `interactive_terminal_required` | The command (`kardus sh`) needs a terminal. |
+| `port_in_use` | `kardus expose` cannot listen on the local port. |
+| `command_timed_out` | `kardus run --timeout` expired. |

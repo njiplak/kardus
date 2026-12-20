@@ -121,7 +121,7 @@ Workstation CLI                             Remote Linux Host (host agent)
 | `SyncProvider` | CLI | Moves source code and build artifacts between workstation and box. | `git-remote-kardus` for code and safe tar stream for artifacts. | Two-way live sync with Mutagen or file watcher (Layer 3). |
 | `PreviewProvider` | CLI | Routes traffic from outside to a localhost port on the host. | Private SSH local tunnel (`127.0.0.1`). | Caddy wildcard proxy, Tailscale Serve, or Cloudflare Tunnel (Layer 3). |
 | `RuntimeDriver` | Host agent | Manages containers, networks, firewall rules, secrets `tmpfs`, and exec calls. | Rootless Podman driver (`--userns=auto`). | Optional Rootless Docker or Incus driver (Layer 3). |
-| `VolumeStore` | Host agent | Manages per-box `/workspace` volumes and snapshots. | Named runtime volumes (`kardus-vol-<hash>`). | Snapshot and clone with image commit, Btrfs, or ZFS (Layer 2). |
+| `VolumeStore` | Host agent | Manages per-box `/workspace` volumes and snapshots. | Named runtime volumes (`kardus-vol-<hash>`). | Snapshot and clone with image commit (Layer 2). Copy-on-write Btrfs or ZFS snapshots come with the Incus driver (Layer 3). |
 
 ## 7. State Ownership and File Locations
 

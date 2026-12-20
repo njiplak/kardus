@@ -62,21 +62,25 @@ func (s *SSH) controlPath() string {
 	return filepath.Join(dir, "%C")
 }
 
-// baseArgs builds the ssh options shared by streams, TTYs, and tunnels.
-func (s *SSH) baseArgs(target Target) ([]string, error) {
+// baseArgs builds the ssh options shared by streams, TTYs, and tunnels. Without
+// multiplex, the session opens its own connection instead of the ControlMaster one.
+func (s *SSH) baseArgs(target Target, multiplex bool) ([]string, error) {
 	persist := s.ControlPersist
 	if persist == "" {
 		persist = "10m"
 	}
 	args := append([]string{}, s.ExtraArgs...)
+	if !multiplex {
+		args = append(args, "-o", "ControlMaster=no", "-o", "ControlPath=none")
+	} else {
+		args = append(args, "-o", "ControlMaster=auto", "-o", "ControlPersist="+persist)
+	}
 	args = append(args,
-		"-o", "ControlMaster=auto",
-		"-o", "ControlPersist="+persist,
 		"-o", "ConnectTimeout=15",
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=3",
 	)
-	if cp := s.controlPath(); cp != "" {
+	if cp := s.controlPath(); multiplex && cp != "" {
 		if cp != "none" {
 			if err := os.MkdirAll(filepath.Dir(cp), 0o700); err != nil {
 				return nil, spec.TransportError("create ssh control socket directory", err)
@@ -91,6 +95,10 @@ func (s *SSH) baseArgs(target Target) ([]string, error) {
 }
 
 func (s *SSH) command(ctx context.Context, rawTarget string, flags []string, remoteArgs []string) (*exec.Cmd, error) {
+	return s.commandWith(ctx, rawTarget, true, flags, remoteArgs)
+}
+
+func (s *SSH) commandWith(ctx context.Context, rawTarget string, multiplex bool, flags []string, remoteArgs []string) (*exec.Cmd, error) {
 	target, err := ParseTarget(rawTarget)
 	if err != nil {
 		return nil, err
@@ -100,7 +108,7 @@ func (s *SSH) command(ctx context.Context, rawTarget string, flags []string, rem
 			return nil, err
 		}
 	}
-	args, err := s.baseArgs(target)
+	args, err := s.baseArgs(target, multiplex)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +173,10 @@ func (s *SSH) RunTTY(ctx context.Context, sshTarget string, remoteArgs []string,
 	} else {
 		flags = append(flags, "-o", "ForwardAgent=no")
 	}
-	cmd, err := s.command(ctx, sshTarget, flags, remoteArgs)
+	// A multiplexed session gets agent forwarding only when the ControlMaster connection
+	// itself was opened with it, and Kardus opens that connection without forwarding. So a
+	// forwarding session opens its own connection.
+	cmd, err := s.commandWith(ctx, sshTarget, !opts.ForwardAgent, flags, remoteArgs)
 	if err != nil {
 		return 0, err
 	}
@@ -190,7 +201,10 @@ func (s *SSH) ForwardLocal(ctx context.Context, sshTarget string, opts TunnelOpt
 		return spec.UsageError(fmt.Sprintf("invalid tunnel host %q", remoteHost), nil)
 	}
 	fwd := fmt.Sprintf("127.0.0.1:%d:%s:%d", opts.LocalPort, remoteHost, opts.RemotePort)
-	cmd, err := s.command(ctx, sshTarget, []string{"-N", "-o", "ExitOnForwardFailure=yes", "-L", fwd}, nil)
+	// Through a ControlMaster, "ssh -N -L" hands the forward to the master and exits: the
+	// tunnel would outlive kardus expose, and a second bind of the port would "succeed".
+	// Its own connection keeps the listener in this process until ctx ends.
+	cmd, err := s.commandWith(ctx, sshTarget, false, []string{"-N", "-o", "ExitOnForwardFailure=yes", "-L", fwd}, nil)
 	if err != nil {
 		return err
 	}

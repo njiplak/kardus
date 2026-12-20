@@ -133,6 +133,44 @@ func TestPushVerifiesHashAndNeverOverwrites(t *testing.T) {
 	}
 }
 
+// Boxes bind-mount the agent binary, and under --userns=auto box root gets only the
+// "other" permission bits, so the binary must be 0755 inside a 0700 version directory.
+func TestPushInstallsExecutableBinaryInPrivateDirectory(t *testing.T) {
+	h := testhost.New(t.TempDir())
+	tr := &testhost.Transport{Hosts: map[string]*testhost.Host{"dev@vps": h}}
+	ctx := context.Background()
+	dir := "/home/dev/.local/share/kardus/agent/0.2.0"
+	final := dir + "/kardus"
+
+	if err := Push(ctx, tr, "dev@vps", "/home/dev", "0.2.0", []byte("agent")); err != nil {
+		t.Fatal(err)
+	}
+	var mkdir, chmod []string
+	for _, c := range h.Calls() {
+		switch c[0] {
+		case "mkdir":
+			mkdir = c
+		case "chmod":
+			chmod = c
+		}
+	}
+	if !slices.Equal(mkdir, []string{"mkdir", "-p", "-m", "0700", dir}) {
+		t.Fatalf("version directory: %v", mkdir)
+	}
+	if len(chmod) != 3 || chmod[1] != "0755" || !strings.HasPrefix(chmod[2], dir+"/kardus.tmp-") {
+		t.Fatalf("binary mode: %v", chmod)
+	}
+
+	// A version pushed before the 0755 rule is fixed in place on the next push.
+	h.Commands = nil
+	if err := Push(ctx, tr, "dev@vps", "/home/dev", "0.2.0", []byte("agent")); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(h.Calls(), func(c []string) bool { return slices.Equal(c, []string{"chmod", "0755", final}) }) {
+		t.Fatalf("existing binary was not made executable: %v", h.Calls())
+	}
+}
+
 func TestRunProbeIgnoresLoginNoise(t *testing.T) {
 	h := testhost.New(t.TempDir())
 	h.Noise = "Last login: today from 10.0.0.1 (no newline)"

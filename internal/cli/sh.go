@@ -43,10 +43,12 @@ func newShCmd(flags *GlobalFlags, ioStreams IO) *cobra.Command {
 // (docs/04-cli-and-host-protocol.md section 1.1).
 func (a *app) runSh(ctx context.Context, name string, forwardAgent bool) error {
 	if a.flags.JSON {
-		return spec.UsageError("kardus sh is interactive and does not support --json; use kardus run", nil)
+		return spec.UsageError("kardus sh is interactive and does not support --json; use kardus run", nil).
+			WithReason(spec.ReasonInteractiveNeeded, "use: kardus run <box> -- <cmd>")
 	}
 	if !ttyCheck(a.io.In) {
-		return spec.UsageError("kardus sh needs an interactive terminal; use kardus run for scripts", nil)
+		return spec.UsageError("kardus sh needs an interactive terminal; use kardus run for scripts", nil).
+			WithReason(spec.ReasonInteractiveNeeded, "use: kardus run <box> -- <cmd>")
 	}
 	bt, err := a.resolveExistingBox(name)
 	if err != nil {
@@ -67,12 +69,13 @@ func (a *app) runSh(ctx context.Context, name string, forwardAgent bool) error {
 	}
 	if forwardAgent {
 		if !bt.lc.Global.Hosts[loc.host].Policy.AllowForwardAgent {
-			return spec.PolicyError(fmt.Sprintf("host %q has policy.allow_forward_agent=false", loc.host), nil)
+			return spec.PolicyError(fmt.Sprintf("host %q has policy.allow_forward_agent=false", loc.host), nil).
+				WithReason(spec.ReasonPolicyDenied, fmt.Sprintf("ask the user to set hosts.%s.policy.allow_forward_agent: true in the global kardus.yml", loc.host))
 		}
 		fmt.Fprintln(a.io.Err, "WARNING: WHILE --forward-agent IS ACTIVE, ANY PROCESS OR AI AGENT INSIDE THE BOX CAN REQUEST SIGNATURES FROM YOUR LOCAL SSH AGENT.")
 	}
 	if loc.rec.Status != "running" {
-		return spec.UsageError(fmt.Sprintf("box %s is %s; run kardus up %s first", bt.box.Identity.Box, loc.rec.Status, bt.box.Identity.Box), nil)
+		return boxNotRunning(bt, loc)
 	}
 	if err := loc.rpc.Call(ctx, protocol.MethodBoxEnvWrite, protocol.BoxEnvWriteParams{ID: bt.id(), Env: envLines}, nil); err != nil {
 		return err

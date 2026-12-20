@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -24,7 +25,13 @@ const (
 	labelSnapshot     = "dev.ilzam.kardus.snapshot"
 	labelSnapshotBox  = "dev.ilzam.kardus.snapshot_box"
 	labelSnapshotName = "dev.ilzam.kardus.snapshot_name"
+
+	// cloneImagePrefix names the private image that kardus clone commits from a box.
+	cloneImagePrefix = "localhost/kardus-clone-tmp-"
 )
+
+// imageIDPattern matches a full podman image ID without the "sha256:" prefix.
+var imageIDPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func snapshotImageRef(boxID, snapName string) string {
 	return "localhost/kardus-snap-" + hashOf(boxID) + ":" + snapName
@@ -56,7 +63,8 @@ func (p *Podman) Snapshot(ctx context.Context, id, snapName, snapRoot string, fo
 	if ok, err := p.exists(ctx, "image", imgRef); err != nil {
 		return protocol.SnapshotRecord{}, err
 	} else if ok && !force {
-		return protocol.SnapshotRecord{}, spec.UsageError(fmt.Sprintf("snapshot %q already exists for box %s; pass --force to replace it", snapName, id), nil)
+		return protocol.SnapshotRecord{}, spec.UsageError(fmt.Sprintf("snapshot %q already exists for box %s; pass --force to replace it", snapName, id), nil).
+			WithReason(spec.ReasonSnapshotExists, "pass --force to replace it, or choose another name")
 	} else if ok {
 		if _, oldImage, err = p.resolveImage(ctx, imgRef); err != nil {
 			return protocol.SnapshotRecord{}, err
@@ -161,6 +169,103 @@ func (p *Podman) ListSnapshots(ctx context.Context, id, snapRoot string) ([]prot
 	return out, nil
 }
 
+// RemoveSnapshot deletes snapshot snapName of box id: its image name and its saved
+// /workspace archive. podman refuses to remove an image that a container still runs from
+// (the box after a rollback, or a clone), so then only the name goes, and Remove or
+// Rollback frees the image once that container is gone.
+func (p *Podman) RemoveSnapshot(ctx context.Context, id, snapName, snapRoot string) (protocol.BoxSnapshotRemoveResult, error) {
+	if err := protocol.ValidateBoxID(id); err != nil {
+		return protocol.BoxSnapshotRemoveResult{}, err
+	}
+	if err := spec.ValidateName("snapshot", snapName); err != nil {
+		return protocol.BoxSnapshotRemoveResult{}, err
+	}
+	imgRef := snapshotImageRef(id, snapName)
+	dir := snapshotDir(snapRoot, id, snapName)
+	imgFound, err := p.exists(ctx, "image", imgRef)
+	if err != nil {
+		return protocol.BoxSnapshotRemoveResult{}, err
+	}
+	if _, err := os.Stat(dir); !imgFound && errors.Is(err, os.ErrNotExist) {
+		return protocol.BoxSnapshotRemoveResult{}, snapshotNotFound(snapName, id)
+	}
+	res := protocol.BoxSnapshotRemoveResult{Name: snapName}
+	if imgFound {
+		if _, rmiErr := p.run(ctx, "rmi", imgRef); rmiErr != nil {
+			if _, err := p.run(ctx, "untag", imgRef); err != nil {
+				return protocol.BoxSnapshotRemoveResult{}, spec.PrerequisiteError(fmt.Sprintf("remove snapshot image %s", imgRef), errors.Join(rmiErr, err))
+			}
+			res.ImageInUse = true
+		}
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return protocol.BoxSnapshotRemoveResult{}, fmt.Errorf("remove snapshot directory: %w", err)
+	}
+	_ = os.Remove(filepath.Join(snapRoot, id)) // succeeds only when no snapshot is left
+	return res, nil
+}
+
+// RemoveSnapshots deletes every snapshot saved for box id (kardus rm --snapshots).
+func (p *Podman) RemoveSnapshots(ctx context.Context, id, snapRoot string) ([]string, error) {
+	if err := protocol.ValidateBoxID(id); err != nil {
+		return nil, err
+	}
+	boxDir := filepath.Join(snapRoot, id)
+	entries, err := os.ReadDir(boxDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	for _, e := range entries {
+		if !e.IsDir() || spec.ValidateName("snapshot", e.Name()) != nil {
+			continue
+		}
+		if _, err := p.RemoveSnapshot(ctx, id, e.Name(), snapRoot); err != nil {
+			return removed, err
+		}
+		removed = append(removed, e.Name())
+	}
+	if err := os.RemoveAll(boxDir); err != nil {
+		return removed, fmt.Errorf("remove snapshot directory: %w", err)
+	}
+	return removed, nil
+}
+
+func snapshotNotFound(snapName, id string) error {
+	return spec.UsageError(fmt.Sprintf("snapshot %q not found for box %s", snapName, id), nil).
+		WithReason(spec.ReasonSnapshotNotFound, "list snapshots with: kardus snap ls <box>")
+}
+
+// containerImage returns the image ID and the image name that container name runs from.
+func (p *Podman) containerImage(ctx context.Context, name string) (id, ref string) {
+	out, err := p.run(ctx, "container", "inspect", "--format", "{{.Image}}\t{{.ImageName}}", name)
+	if err != nil {
+		return "", ""
+	}
+	id, ref, _ = strings.Cut(strings.TrimSpace(string(out)), "\t")
+	return id, ref
+}
+
+// releaseImage removes the image of a box container that is gone, when only Kardus
+// needs it: the private image of a clone, or a snapshot image whose name kardus snap rm
+// removed. podman keeps an image that another container still uses, so errors are ignored.
+func (p *Podman) releaseImage(ctx context.Context, id, ref string) {
+	if strings.HasPrefix(ref, cloneImagePrefix) {
+		_, _ = p.run(ctx, "rmi", ref)
+		return
+	}
+	if !strings.HasPrefix(id, "sha256:") && !imageIDPattern.MatchString(id) {
+		return
+	}
+	out, err := p.run(ctx, "image", "inspect", "--format", "{{len .RepoTags}} {{index .Labels \""+labelSnapshot+"\"}}", id)
+	if err == nil && strings.TrimSpace(string(out)) == "0 true" {
+		_, _ = p.run(ctx, "rmi", id)
+	}
+}
+
 // Rollback restores box id's filesystem and /workspace volume from snapName, preserving
 // all mandatory hardening controls and namespace firewall rules.
 func (p *Podman) Rollback(ctx context.Context, id, snapName, snapRoot string, createReq protocol.BoxCreateParams) (protocol.StatusResult, error) {
@@ -174,7 +279,7 @@ func (p *Podman) Rollback(ctx context.Context, id, snapName, snapRoot string, cr
 	if ok, err := p.exists(ctx, "image", imgRef); err != nil {
 		return protocol.StatusResult{}, err
 	} else if !ok {
-		return protocol.StatusResult{}, spec.UsageError(fmt.Sprintf("snapshot %q not found for box %s", snapName, id), nil)
+		return protocol.StatusResult{}, snapshotNotFound(snapName, id)
 	}
 	_, imgDigest, err := p.resolveImage(ctx, imgRef)
 	if err != nil {
@@ -232,8 +337,9 @@ func (p *Podman) Rollback(ctx context.Context, id, snapName, snapRoot string, cr
 	}
 
 	// Stop and remove only the main container; recreate the /workspace volume cleanly.
+	oldImage, oldRef := p.containerImage(ctx, id)
 	_, _ = p.run(ctx, "stop", "--ignore", "--time", "10", id)
-	if _, err := p.run(ctx, "rm", "--force", "--ignore", "--time", "10", id); err != nil {
+	if _, err := p.run(ctx, "rm", "--force", "--ignore", "--volumes", "--time", "10", id); err != nil {
 		return protocol.StatusResult{}, spec.PrerequisiteError("remove container before rollback", err)
 	}
 	restoreErr := p.restoreVolume(ctx, volName, volTar, labels)
@@ -242,6 +348,8 @@ func (p *Podman) Rollback(ctx context.Context, id, snapName, snapRoot string, cr
 	if _, err := p.run(ctx, args...); err != nil {
 		return protocol.StatusResult{}, spec.PrerequisiteError("recreate box container from snapshot", errors.Join(restoreErr, err))
 	}
+	// A snapshot image still has its name, so this frees only an image nothing else needs.
+	p.releaseImage(ctx, oldImage, oldRef)
 	if restoreErr != nil {
 		return protocol.StatusResult{}, restoreErr
 	}
@@ -324,14 +432,14 @@ func (p *Podman) Clone(ctx context.Context, sourceID, snapName, targetBox, snapR
 		if ok, err := p.exists(ctx, "image", imgRef); err != nil {
 			return protocol.BoxCloneResult{}, err
 		} else if !ok {
-			return protocol.BoxCloneResult{}, spec.UsageError(fmt.Sprintf("snapshot %q not found for box %s", snapName, sourceID), nil)
+			return protocol.BoxCloneResult{}, snapshotNotFound(snapName, sourceID)
 		}
 		volTar = filepath.Join(snapshotDir(snapRoot, sourceID, snapName), "workspace.tar")
 		if _, err := os.Stat(volTar); err != nil {
 			return protocol.BoxCloneResult{}, spec.UsageError(fmt.Sprintf("snapshot %q workspace archive is missing", snapName), err)
 		}
 	} else {
-		imgRef = "localhost/kardus-clone-tmp-" + targetHash + ":latest"
+		imgRef = cloneImagePrefix + targetHash + ":latest"
 		if _, err := p.run(ctx, "commit", sourceID, imgRef); err != nil {
 			return protocol.BoxCloneResult{}, spec.PrerequisiteError("commit source box for clone", err)
 		}

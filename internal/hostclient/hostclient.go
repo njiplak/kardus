@@ -113,7 +113,8 @@ func startError(target, ver, stderr string, waitErr, bannerErr error) error {
 	case code == 127:
 		return &AgentMissingError{Target: target, Version: ver}
 	case code == 255:
-		return spec.TransportError(fmt.Sprintf("ssh to %s failed: %s", target, detail), nil)
+		return spec.TransportError(fmt.Sprintf("ssh to %s failed: %s", target, detail), nil).
+			WithReason(spec.ReasonHostUnreachable, "check SSH access to the host, then run: kardus host check")
 	case detail != "":
 		return spec.TransportError(fmt.Sprintf("host agent on %s did not start (exit %d): %s", target, code, detail), bannerErr)
 	default:

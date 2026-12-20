@@ -195,7 +195,16 @@ func (h *Handler) Handle(ctx context.Context, method string, raw json.RawMessage
 		if err := h.State.Delete(p.ID); err != nil {
 			return nil, err
 		}
-		return protocol.StatusResult{ID: p.ID, Status: "removed"}, nil
+		res := protocol.BoxRemoveResult{StatusResult: protocol.StatusResult{ID: p.ID, Status: "removed"}}
+		if p.RemoveSnapshots {
+			// After the container is gone, so podman can delete the image it ran from.
+			removed, err := h.Driver.RemoveSnapshots(ctx, p.ID, h.State.SnapshotsDir())
+			if err != nil {
+				return nil, err
+			}
+			res.RemovedSnapshots = removed
+		}
+		return res, nil
 
 	case protocol.MethodBoxEnvWrite:
 		var p protocol.BoxEnvWriteParams
@@ -288,6 +297,20 @@ func (h *Handler) Handle(ctx context.Context, method string, raw json.RawMessage
 			snaps = []protocol.SnapshotRecord{}
 		}
 		return protocol.BoxSnapshotListResult{Snapshots: snaps}, nil
+
+	case protocol.MethodBoxSnapshotRm:
+		var p protocol.BoxSnapshotRemoveParams
+		if err := decode(raw, &p); err != nil {
+			return nil, err
+		}
+		// Like box.snapshot.list, this needs no container: snapshots outlive kardus rm.
+		if err := protocol.ValidateBoxID(p.ID); err != nil {
+			return nil, err
+		}
+		if err := spec.ValidateName("snapshot", p.Name); err != nil {
+			return nil, err
+		}
+		return h.Driver.RemoveSnapshot(ctx, p.ID, p.Name, h.State.SnapshotsDir())
 
 	case protocol.MethodBoxRollback:
 		var p protocol.BoxRollbackParams

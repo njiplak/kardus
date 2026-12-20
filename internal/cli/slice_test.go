@@ -368,11 +368,19 @@ func TestUpRefusesDuplicateWhenMatchingHostIsUnreachable(t *testing.T) {
 	e.writeProject("version: 1\nboxes:\n  dev:\n    image: docker.io/library/alpine:3.20\n    need: [eu]\n")
 
 	code, _, errOut := e.run(e.projectArgs("up")...)
-	if code != spec.ExitTransport || !strings.Contains(errOut, "gpu2") {
+	if code != spec.ExitTransport || !strings.Contains(errOut, "gpu2") || !strings.Contains(errOut, "possible duplicate box") {
 		t.Fatalf("up with unreachable candidate: code=%d stderr=%q", code, errOut)
 	}
 	if len(e.host.Driver.Boxes) != 0 {
 		t.Fatal("box was created although a matching host did not answer")
+	}
+	// Commands that never create a box report the unreachable host without the
+	// duplicate-box reason.
+	for _, args := range [][]string{{"stop", "dev"}, {"run", "dev", "--", "true"}, {"snap", "ls", "dev"}} {
+		code, _, errOut := e.run(e.projectArgs(args...)...)
+		if !strings.Contains(errOut, "gpu2") || strings.Contains(errOut, "duplicate") {
+			t.Fatalf("%v with unreachable candidate: code=%d stderr=%q", args, code, errOut)
+		}
 	}
 
 	// An explicit --host skips the search, so the reachable host is used.

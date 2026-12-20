@@ -212,3 +212,133 @@ func (f *failImportRunner) Run(ctx context.Context, stdin io.Reader, args ...str
 	}
 	return f.recordingRunner.Run(ctx, stdin, args...)
 }
+
+// inUseRunner fails "podman rmi <name>" like podman does for an image that a container
+// runs from, and reports dangling Kardus snapshot images for "image inspect".
+type inUseRunner struct {
+	*recordingRunner
+	inUse    map[string]bool
+	dangling map[string]bool
+}
+
+func (u *inUseRunner) Run(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
+	switch {
+	case len(args) == 2 && args[0] == "rmi" && u.inUse[args[1]]:
+		u.calls = append(u.calls, args)
+		return nil, &CommandError{Args: args, ExitCode: 2, Stderr: "image is in use by a container"}
+	case len(args) == 5 && args[0] == "container" && args[1] == "inspect" && args[3] == "{{.Image}}\t{{.ImageName}}":
+		u.calls = append(u.calls, args)
+		return []byte(strings.Repeat("cd", 32) + "\tlocalhost/kardus-snap-x:old\n"), nil
+	case len(args) == 5 && args[0] == "image" && args[1] == "inspect" && u.dangling[args[4]]:
+		u.calls = append(u.calls, args)
+		return []byte("0 true\n"), nil
+	}
+	return u.recordingRunner.Run(ctx, stdin, args...)
+}
+
+func TestRemoveSnapshotKeepsImageInUseAndBoxRemovalFreesIt(t *testing.T) {
+	ctx := context.Background()
+	r := newRunner()
+	drv := newDriver(r)
+	snapRoot := t.TempDir()
+	p := baseParams()
+	p.Services = nil
+	res, err := drv.Create(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.images = map[string]bool{}
+	snap, err := drv.Snapshot(ctx, res.ID, "pre-edit", snapRoot, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.images[snap.SnapshotID] = true
+	u := &inUseRunner{recordingRunner: r, inUse: map[string]bool{snap.SnapshotID: true}, dangling: map[string]bool{}}
+	drv.Runner = u
+
+	// The box runs from the snapshot image after a rollback, so only the name goes.
+	out, err := drv.RemoveSnapshot(ctx, res.ID, "pre-edit", snapRoot)
+	if err != nil || !out.ImageInUse {
+		t.Fatalf("RemoveSnapshot = (%+v, %v)", out, err)
+	}
+	if len(r.find("untag", snap.SnapshotID)) != 1 {
+		t.Fatalf("in-use snapshot image was not untagged: %v", r.calls)
+	}
+	if _, err := os.Stat(filepath.Join(snapRoot, res.ID)); !os.IsNotExist(err) {
+		t.Fatalf("snapshot directory left behind: %v", err)
+	}
+	r.images[snap.SnapshotID] = false
+	if _, err := drv.RemoveSnapshot(ctx, res.ID, "pre-edit", snapRoot); spec.ExitCode(err) != spec.ExitUsageConfig {
+		t.Fatalf("removing a missing snapshot: err = %v, want usage error", err)
+	}
+
+	// Removing the box frees the now nameless snapshot image it ran from.
+	imageID := strings.Repeat("cd", 32)
+	u.dangling[imageID] = true
+	r.calls = nil
+	if err := drv.Remove(ctx, res.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.find("rmi", imageID)) != 1 {
+		t.Fatalf("box removal did not free the dangling snapshot image: %v", r.calls)
+	}
+}
+
+func TestRemoveSnapshotsDeletesEverySnapshot(t *testing.T) {
+	ctx := context.Background()
+	r := newRunner()
+	drv := newDriver(r)
+	snapRoot := t.TempDir()
+	p := baseParams()
+	p.Services = nil
+	res, err := drv.Create(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.images = map[string]bool{}
+	for _, n := range []string{"a", "b"} {
+		snap, err := drv.Snapshot(ctx, res.ID, n, snapRoot, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.images[snap.SnapshotID] = true
+	}
+	removed, err := drv.RemoveSnapshots(ctx, res.ID, snapRoot)
+	if err != nil || !slices.Equal(removed, []string{"a", "b"}) {
+		t.Fatalf("RemoveSnapshots = (%v, %v)", removed, err)
+	}
+	if len(r.find("rmi")) != 2 {
+		t.Fatalf("rmi calls = %v", r.find("rmi"))
+	}
+	if _, err := os.Stat(filepath.Join(snapRoot, res.ID)); !os.IsNotExist(err) {
+		t.Fatalf("snapshot directory left behind: %v", err)
+	}
+}
+
+// Anonymous volumes (image VOLUME paths such as redis /data) go with their container;
+// the named /workspace volume stays unless removeVolume is set.
+func TestRemoveDeletesAnonymousVolumes(t *testing.T) {
+	ctx := context.Background()
+	r := newRunner()
+	drv := newDriver(r)
+	res, err := drv.Create(ctx, baseParams())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.calls = nil
+	if err := drv.Remove(ctx, res.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	rms := r.find("rm")
+	if len(rms) < 2 {
+		t.Fatalf("expected box and sidecar removals: %v", r.calls)
+	}
+	for _, c := range rms {
+		if !slices.Contains(c, "--volumes") {
+			t.Fatalf("podman rm without --volumes: %v", c)
+		}
+	}
+	if len(r.find("volume", "rm")) != 0 {
+		t.Fatalf("named /workspace volume removed without removeVolume: %v", r.calls)
+	}
+}

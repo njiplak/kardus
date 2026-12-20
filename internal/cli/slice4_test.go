@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -92,6 +94,18 @@ func TestExposeForwardsMappedPort(t *testing.T) {
 	}
 	if len(e.host.Tunnels) != 1 || e.host.Tunnels[0].LocalPort != 13000 || e.host.Tunnels[0].RemotePort != 41000 {
 		t.Fatalf("recorded tunnels = %+v", e.host.Tunnels)
+	}
+
+	// A busy local port fails before the endpoint is printed or a tunnel starts.
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	port := strconv.Itoa(busy.Addr().(*net.TCPAddr).Port)
+	code, out, errOut := e.run(e.projectArgs("expose", "dev", "3000", "--local-port", port, "--json")...)
+	if code != spec.ExitUsageConfig || out != "" || !strings.Contains(errOut, spec.ReasonPortInUse) || len(e.host.Tunnels) != 1 {
+		t.Fatalf("expose on busy port: code=%d out=%q err=%q tunnels=%d", code, out, errOut, len(e.host.Tunnels))
 	}
 }
 

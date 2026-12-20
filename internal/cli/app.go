@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -81,10 +82,10 @@ func (a *app) loadGlobal() (*config.GlobalManifest, error) {
 	return config.ParseGlobalManifest(raw)
 }
 
-// interactive reports whether prompts are allowed: never under --json, and only when
-// stdin is a terminal.
+// interactive reports whether prompts are allowed: never under --json or
+// KARDUS_NON_INTERACTIVE=1, and only when stdin is a terminal.
 func (a *app) interactive() bool {
-	return !a.flags.JSON && ttyCheck(a.io.In)
+	return !a.flags.JSON && !a.flags.NonInteractive && ttyCheck(a.io.In)
 }
 
 func (a *app) readLine(prompt string) (string, error) {
@@ -108,8 +109,27 @@ func (a *app) confirm(prompt string) (bool, error) {
 	return ans == "y" || ans == "yes", nil
 }
 
+// warnf prints a warning on stderr. Under --json it collects the warning instead, so
+// stderr stays clean: printJSON adds it to the result and Execute adds it to an error.
 func (a *app) warnf(format string, args ...any) {
-	fmt.Fprintf(a.io.Err, "warning: "+format+"\n", args...)
+	msg := fmt.Sprintf(format, args...)
+	if a.flags.JSON {
+		a.flags.warnings = append(a.flags.warnings, msg)
+		return
+	}
+	fmt.Fprintf(a.io.Err, "warning: %s\n", msg)
+}
+
+// warnWriter turns lines written by other packages into warnf calls.
+type warnWriter struct{ a *app }
+
+func (w warnWriter) Write(p []byte) (int, error) {
+	for _, line := range strings.Split(strings.TrimSpace(string(p)), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			w.a.warnf("%s", line)
+		}
+	}
+	return len(p), nil
 }
 
 func (a *app) infof(format string, args ...any) {
@@ -119,11 +139,48 @@ func (a *app) infof(format string, args ...any) {
 	fmt.Fprintf(a.io.Err, format+"\n", args...)
 }
 
+// printJSON writes v as indented JSON. When v is an object without a "warnings" field,
+// it adds the warnings collected by warnf.
 func (a *app) printJSON(v any) error {
-	enc := json.NewEncoder(a.io.Out)
-	enc.SetIndent("", "  ")
-	return enc.Encode(v)
+	raw, err := marshalJSON(v)
+	if err != nil {
+		return err
+	}
+	if w := a.flags.warnings; len(w) > 0 && len(raw) >= 2 && raw[0] == '{' {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) == nil {
+			if _, ok := fields["warnings"]; !ok {
+				list, _ := marshalJSON(w)
+				sep := ","
+				if len(fields) == 0 {
+					sep = ""
+				}
+				raw = append(append(append(raw[:len(raw)-1:len(raw)-1], sep+`"warnings":`...), list...), '}')
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, raw, "", "  "); err != nil {
+		return err
+	}
+	buf.WriteByte('\n')
+	_, err = a.io.Out.Write(buf.Bytes())
+	return err
 }
+
+// marshalJSON is json.Marshal that keeps <, >, and & readable for people.
+func marshalJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// warnings returns the warnings collected under --json.
+func (a *app) warnings() []string { return a.flags.warnings }
 
 // ensureOwner prompts once for the global owner when it is unset (kardus host add).
 func (a *app) ensureOwner(global *config.GlobalManifest, ownerFlag string) error {
@@ -169,7 +226,7 @@ func (a *app) agentSource(opts agentOptions) bootstrap.AgentSource {
 		BaseURL:       version.ReleaseBaseURL,
 		LocalBinary:   local,
 		AllowUnsigned: local != "" && version.IsDev(),
-		Warn:          a.io.Err,
+		Warn:          warnWriter{a},
 	}
 }
 
@@ -205,6 +262,8 @@ type pool struct {
 	app   *app
 	hosts map[string]config.HostConfig
 	conns map[string]*hostclient.RPC
+	// readOnly never installs a missing host agent (kardus inspect, kardus up --dry-run).
+	readOnly bool
 }
 
 func (a *app) newPool(hosts map[string]config.HostConfig) *pool {
@@ -219,7 +278,17 @@ func (p *pool) get(ctx context.Context, host string) (*hostclient.RPC, error) {
 	if !ok {
 		return nil, spec.UsageError(fmt.Sprintf("unknown host %q", host), nil)
 	}
-	c, err := p.app.connect(ctx, hc.SSH, agentOptions{})
+	var c *hostclient.RPC
+	var err error
+	if p.readOnly {
+		c, err = hostclient.Dial(ctx, p.app.tr, hc.SSH, version.Version)
+		if hostclient.IsAgentMissing(err) {
+			return nil, spec.PrerequisiteError(fmt.Sprintf("host agent %s is not installed on host %s, and this read-only command does not install it", version.Version, host), nil).
+				WithReason(spec.ReasonAgentNotInstalled, "run: kardus host check "+host)
+		}
+	} else {
+		c, err = p.app.connect(ctx, hc.SSH, agentOptions{})
+	}
 	if err != nil {
 		return nil, err
 	}

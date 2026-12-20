@@ -65,10 +65,16 @@ func runExec(ctx context.Context, d runtime.Driver, req protocol.ExecRequest, st
 		if err != nil {
 			return 0, err
 		}
-		return d.Exec(ctx, req.BoxID, runtime.ExecOptions{
+		code, err := d.Exec(ctx, req.BoxID, runtime.ExecOptions{
 			Command: req.Command, TTY: req.TTY, Workdir: req.Workdir, Env: env, StopOnCancel: true,
 			Stdin: stdin, Stdout: stdout, Stderr: stderr,
 		})
+		if err == nil && (code == 126 || code == 127) && req.Workdir != "" && workdirMissing(ctx, d, req.BoxID, req.Workdir) {
+			// The OCI runtime reports a failed chdir like a missing command. The command never
+			// started, so this is a setup failure (exit 125), not the command's exit code.
+			return 0, spec.UsageError(fmt.Sprintf("workdir %s does not exist in box %s", req.Workdir, req.BoxID), nil)
+		}
+		return code, err
 
 	case protocol.ExecKindShell:
 		if paths, perr := xdg.Default(); perr == nil {
@@ -103,6 +109,13 @@ func runExec(ctx context.Context, d runtime.Driver, req protocol.ExecRequest, st
 		return runTarExec(ctx, d, req, stdin, stdout, stderr)
 	}
 	return 0, spec.UsageError(fmt.Sprintf("unknown exec kind %q", req.Kind), nil)
+}
+
+// workdirMissing reports whether dir is surely not a directory in the box. It is false
+// when the check cannot run, for example in an image without "test".
+func workdirMissing(ctx context.Context, d runtime.Driver, id, dir string) bool {
+	code, err := d.Exec(ctx, id, runtime.ExecOptions{Command: []string{"test", "-d", dir}, Workdir: "/"})
+	return err == nil && code == 1
 }
 
 // runGitExec runs git-upload-pack, git-receive-pack, or repository init inside the box.

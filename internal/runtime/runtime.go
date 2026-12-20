@@ -74,6 +74,9 @@ type Driver interface {
 	// Layer 2 operations: snapshots, rollback, clone, idle inspection, and image pre-warming.
 	Snapshot(ctx context.Context, id, snapName, snapDir string, force bool) (protocol.SnapshotRecord, error)
 	ListSnapshots(ctx context.Context, id, snapDir string) ([]protocol.SnapshotRecord, error)
+	RemoveSnapshot(ctx context.Context, id, snapName, snapDir string) (protocol.BoxSnapshotRemoveResult, error)
+	// RemoveSnapshots deletes every snapshot of box id and returns their names.
+	RemoveSnapshots(ctx context.Context, id, snapDir string) ([]string, error)
 	Rollback(ctx context.Context, id, snapName, snapDir string, createReq protocol.BoxCreateParams) (protocol.StatusResult, error)
 	Clone(ctx context.Context, sourceID, snapName, targetBox, snapDir string, sourceCreate protocol.BoxCreateParams) (protocol.BoxCloneResult, error)
 	ListProcesses(ctx context.Context, id string) ([]string, error)

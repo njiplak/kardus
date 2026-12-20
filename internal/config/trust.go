@@ -102,13 +102,13 @@ func (ts *TrustStore) RequireApproved(req TrustRequirements) error {
 		return spec.PolicyError(
 			fmt.Sprintf("project manifest requires trust approval (unapproved env: %v, unapproved network.allow: %v)", missingEnv, missingAllow),
 			nil,
-		)
+		).WithReason(spec.ReasonTrustRequired, "run the same kardus command in a terminal without --json and approve the prompt")
 	}
 	if ts.LocalPending(req) {
 		return spec.PolicyError(
 			fmt.Sprintf("local manifest %s is new or changed and requires trust approval (run kardus up interactively to review it)", req.LocalPath),
 			nil,
-		)
+		).WithReason(spec.ReasonTrustRequired, "run the same kardus command in a terminal without --json and approve the prompt")
 	}
 	return nil
 }
