@@ -83,6 +83,7 @@ func (a *app) runHostDaemonInstall(ctx context.Context, hostName string, yes boo
 		return spec.PrerequisiteError(fmt.Sprintf("systemd linger is off on %q; run: sudo loginctl enable-linger %s", hostName, info.User), nil)
 	}
 
+	wasDaemon := rpc.Hello.Daemon
 	var idleBoxes []string
 	if global.Owner != "" {
 		var list protocol.BoxListResult
@@ -113,6 +114,27 @@ func (a *app) runHostDaemonInstall(ctx context.Context, hostName string, yes boo
 		}
 	}
 
+	// The global templates of this workstation become the whole pre-warm list, so an image
+	// whose template was removed stops being pulled, and no templates stops pre-warming.
+	prewarm := []string{}
+	for _, t := range global.Templates {
+		if t.Image != nil && *t.Image != "" {
+			prewarm = append(prewarm, *t.Image)
+		}
+	}
+	slices.Sort(prewarm)
+	prewarm = slices.Compact(prewarm)
+
+	// Replace prewarm.json before restarting an existing daemon so its startup pull never
+	// fetches an image whose template was just removed. Older daemons without "replace"
+	// fail here harmlessly and get updated by the post-restart call below.
+	if wasDaemon {
+		if prpc, perr := a.connect(ctx, hc.SSH, agentOptions{}); perr == nil {
+			_ = prpc.Call(ctx, protocol.MethodHostPrewarm, protocol.HostPrewarmParams{Images: prewarm, Replace: true}, nil)
+			_ = prpc.Close()
+		}
+	}
+
 	home, _, err := bootstrap.HomeAndArch(ctx, a.tr, hc.SSH)
 	if err != nil {
 		return err
@@ -125,16 +147,6 @@ func (a *app) runHostDaemonInstall(ctx context.Context, hostName string, yes boo
 		return err
 	}
 
-	// The global templates of this workstation become the whole pre-warm list, so an image
-	// whose template was removed stops being pulled, and no templates stops pre-warming.
-	prewarm := []string{}
-	for _, t := range global.Templates {
-		if t.Image != nil && *t.Image != "" {
-			prewarm = append(prewarm, *t.Image)
-		}
-	}
-	slices.Sort(prewarm)
-	prewarm = slices.Compact(prewarm)
 	var pRes protocol.HostPrewarmResult
 	drpc, err := a.connect(ctx, hc.SSH, agentOptions{})
 	if err == nil {

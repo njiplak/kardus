@@ -259,3 +259,73 @@ func TestStatsCollectorAndPrewarmer(t *testing.T) {
 		t.Fatalf("an emptied pre-warm list still pulled %v", drv.PulledImages)
 	}
 }
+
+type blockingPullDriver struct {
+	*runtimetest.Driver
+	onPull func(ctx context.Context, ref string) error
+}
+
+func (b *blockingPullDriver) PullImage(ctx context.Context, ref string) error {
+	return b.onPull(ctx, ref)
+}
+
+func TestPrewarmerCancelsInFlightPullOnReplace(t *testing.T) {
+	started := make(chan string, 2)
+	cancelled := make(chan string, 2)
+	drv := &blockingPullDriver{
+		Driver: runtimetest.New(),
+		onPull: func(ctx context.Context, ref string) error {
+			started <- ref
+			<-ctx.Done()
+			cancelled <- ref
+			return ctx.Err()
+		},
+	}
+
+	pw := &Prewarmer{Paths: xdg.Paths{StateHome: t.TempDir()}, Driver: drv}
+	if _, err := pw.Register([]string{"busybox:1.36.1"}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pw.Run(ctx)
+	}()
+
+	select {
+	case ref := <-started:
+		if ref != "docker.io/library/busybox:1.36.1" {
+			t.Fatalf("unexpected pull ref %q", ref)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial prewarm pull")
+	}
+
+	// Registering the exact same list again must not cancel an in-flight pull.
+	if _, err := pw.Register([]string{"busybox:1.36.1"}, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ref := <-cancelled:
+		t.Fatalf("unchanged Register cancelled in-flight pull of %q", ref)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Replacing with an empty list cancels the in-flight pull of the removed image.
+	if _, err := pw.Register(nil, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ref := <-cancelled:
+		if ref != "docker.io/library/busybox:1.36.1" {
+			t.Fatalf("cancelled ref = %q, want busybox", ref)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("replacing prewarm list did not cancel in-flight pull")
+	}
+
+	cancel()
+	<-done
+}

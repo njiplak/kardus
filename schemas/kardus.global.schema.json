@@ -295,9 +295,7 @@
         "runtime": {
           "description": "Workstation-wide fallback settings.",
           "enum": [
-            "podman",
-            "incus",
-            "docker"
+            "podman"
           ],
           "type": "string"
         },
@@ -379,11 +377,9 @@
             "type": "object"
           },
           "runtime": {
-            "description": "Runtime engine (podman in Layer 1, with incus or docker optional later). Default: podman.",
+            "description": "Runtime engine (podman only; incus is planned for Layer 3). Default: podman.",
             "enum": [
-              "podman",
-              "incus",
-              "docker"
+              "podman"
             ],
             "type": "string"
           },

@@ -23,8 +23,9 @@ type Prewarmer struct {
 	Interval time.Duration
 	Log      *slog.Logger
 
-	mu      sync.Mutex
-	trigger chan struct{}
+	mu         sync.Mutex
+	trigger    chan struct{}
+	cancelPull context.CancelFunc
 }
 
 type prewarmFile struct {
@@ -42,9 +43,10 @@ func (p *Prewarmer) Register(images []string, replace bool) ([]string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	prev := p.loadLocked()
 	var cur []string
 	if !replace {
-		cur = p.loadLocked()
+		cur = prev
 	}
 	set := make(map[string]struct{}, len(cur)+len(images))
 	for _, img := range cur {
@@ -65,10 +67,15 @@ func (p *Prewarmer) Register(images []string, replace bool) ([]string, error) {
 	if err := p.saveLocked(all); err != nil {
 		return nil, err
 	}
-	if p.trigger != nil {
-		select {
-		case p.trigger <- struct{}{}:
-		default:
+	if !slices.Equal(prev, all) {
+		if p.cancelPull != nil {
+			p.cancelPull()
+		}
+		if p.trigger != nil {
+			select {
+			case p.trigger <- struct{}{}:
+			default:
+			}
 		}
 	}
 	return all, nil
@@ -86,10 +93,29 @@ func (p *Prewarmer) PullAll(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := p.Driver.PullImage(ctx, img); err != nil && p.Log != nil {
-			p.Log.Warn("template pre-warm pull failed", "image", img, "err", err)
+		if err := p.Driver.PullImage(ctx, img); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if p.Log != nil {
+				p.Log.Warn("template pre-warm pull failed", "image", img, "err", err)
+			}
 		}
 	}
+}
+
+func (p *Prewarmer) runPass(ctx context.Context) {
+	passCtx, cancel := context.WithCancel(ctx)
+	p.mu.Lock()
+	p.cancelPull = cancel
+	p.mu.Unlock()
+
+	p.PullAll(passCtx)
+
+	p.mu.Lock()
+	p.cancelPull = nil
+	p.mu.Unlock()
+	cancel()
 }
 
 // Run periodically pulls registered template images until ctx ends.
@@ -105,7 +131,7 @@ func (p *Prewarmer) Run(ctx context.Context) {
 	if interval <= 0 {
 		interval = 6 * time.Hour
 	}
-	p.PullAll(ctx)
+	p.runPass(ctx)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -113,9 +139,9 @@ func (p *Prewarmer) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-trig:
-			p.PullAll(ctx)
+			p.runPass(ctx)
 		case <-ticker.C:
-			p.PullAll(ctx)
+			p.runPass(ctx)
 		}
 	}
 }

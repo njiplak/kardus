@@ -548,10 +548,15 @@ func validCPUs(v float64) bool {
 
 func validateRuntime(label, runtime string) error {
 	switch runtime {
-	case "podman", "incus", "docker":
+	case "podman":
 		return nil
+	case "incus", "docker":
+		return spec.UsageError(
+			fmt.Sprintf("%s %q has no runtime driver yet (only podman is supported; Layer 3 tracks alternative runtimes)", label, runtime),
+			nil,
+		).WithReason("", fmt.Sprintf("set %s: podman", label))
 	default:
-		return spec.UsageError(fmt.Sprintf("%s %q is unsupported (expected podman, incus, or docker)", label, runtime), nil)
+		return spec.UsageError(fmt.Sprintf("%s %q is unsupported (expected podman)", label, runtime), nil)
 	}
 }
 
@@ -647,8 +652,8 @@ func Layer1Warnings(box *ResolvedBox, global *GlobalManifest) []string {
 		// the condition instead of claiming the setting is ignored.
 		warns = append(warns, fmt.Sprintf("idle_timeout=%s takes effect only when the Layer 2 host daemon runs (kardus host daemon install <host>)", box.IdleTimeout))
 	}
-	if global != nil && global.Defaults.Host != nil && *global.Defaults.Host == "auto" {
-		warns = append(warns, `defaults.host="auto" requires the Layer 2 host daemon; specify a host or configure placement`)
+	if box.Host == "auto" {
+		warns = append(warns, `defaults.host="auto" requires the Layer 2 host daemon (kardus host daemon install <host>)`)
 	}
 	return warns
 }

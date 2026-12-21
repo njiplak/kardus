@@ -251,8 +251,60 @@ func TestDaemonInstallReplacesPrewarmList(t *testing.T) {
 	if !strings.Contains(list, "busybox:1.36.1") || strings.Contains(list, "nginx") {
 		t.Fatalf("after removing a template: %s", list)
 	}
+	// On an already-running daemon, prewarm.json is replaced before systemctl restarts
+	// the unit so the restarted daemon does not pull a just-removed template on startup.
+	beforeCmds := len(e.host.Commands)
 	out, list = install("")
 	if strings.Contains(list, "busybox") || strings.Contains(out, "prewarm_images") {
 		t.Fatalf("after removing all templates: out=%s list=%s", out, list)
+	}
+	stdioBeforeRestart := 0
+	sawRestart := false
+	for _, cmd := range e.host.Commands[beforeCmds:] {
+		if len(cmd) >= 3 && cmd[1] == "agent" && cmd[2] == "stdio" && !sawRestart {
+			stdioBeforeRestart++
+		}
+		if len(cmd) >= 3 && cmd[0] == "systemctl" && cmd[2] == "restart" {
+			sawRestart = true
+		}
+	}
+	// Expect 2 agent stdio calls before restart: initial host.info/box.list + pre-restart host.prewarm.
+	if !sawRestart || stdioBeforeRestart < 2 {
+		t.Fatalf("expected pre-restart host.prewarm call before systemctl restart (sawRestart=%v stdioBeforeRestart=%d)", sawRestart, stdioBeforeRestart)
+	}
+}
+
+func TestUpSuppressesLayer1WarningsWhenDaemonRuns(t *testing.T) {
+	e := newSliceEnv(t)
+	e.addHost()
+	base, err := os.ReadFile(e.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgAuto := string(base) + "\ndefaults:\n  host: auto\n"
+	if err := os.WriteFile(e.cfg, []byte(cfgAuto), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.writeProject("version: 1\nboxes:\n  dev:\n    image: docker.io/library/alpine:3.20\n    idle_timeout: 45m\n    sync:\n      mode: manual\n")
+
+	// Without daemon active, both --dry-run and up emit Layer 1 warnings.
+	out := e.mustRun(e.projectArgs("up", "--dry-run", "--json")...)
+	if !strings.Contains(out, `"warnings"`) || !strings.Contains(out, "idle_timeout=45m0s") || !strings.Contains(out, `defaults.host=\"auto\"`) {
+		t.Fatalf("expected Layer 1 warnings without daemon on dry-run: %s", out)
+	}
+	out = e.mustRun(e.projectArgs("up", "--json")...)
+	if !strings.Contains(out, `"warnings"`) || !strings.Contains(out, "idle_timeout=45m0s") || !strings.Contains(out, `defaults.host=\"auto\"`) {
+		t.Fatalf("expected Layer 1 warnings without daemon on up: %s", out)
+	}
+
+	// Once the Layer 2 daemon runs, neither --dry-run nor up emits stale Layer 1 warnings.
+	e.host.Daemon = true
+	out = e.mustRun(e.projectArgs("up", "--dry-run", "--json")...)
+	if strings.Contains(out, `"warnings"`) {
+		t.Fatalf("unexpected Layer 1 warnings with daemon active on dry-run: %s", out)
+	}
+	out = e.mustRun(e.projectArgs("up", "--json")...)
+	if strings.Contains(out, `"warnings"`) {
+		t.Fatalf("unexpected Layer 1 warnings with daemon active on up: %s", out)
 	}
 }

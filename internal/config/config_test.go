@@ -1,9 +1,11 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -710,3 +712,61 @@ boxes:
 		t.Fatalf("cycle detection: err=%v (code=%d), want ExitUsageConfig", err, spec.ExitCode(err))
 	}
 }
+
+func TestRuntimeRejectsUnimplementedDrivers(t *testing.T) {
+	cases := []struct {
+		name     string
+		yaml     string
+		wantHint string
+	}{
+		{
+			name: "host incus",
+			yaml: "version: 1\nhosts:\n  vps:\n    ssh: user@host\n    runtime: incus\n",
+			wantHint: "set hosts.vps.runtime: podman",
+		},
+		{
+			name: "host docker",
+			yaml: "version: 1\nhosts:\n  vps:\n    ssh: user@host\n    runtime: docker\n",
+			wantHint: "set hosts.vps.runtime: podman",
+		},
+		{
+			name: "defaults incus",
+			yaml: "version: 1\ndefaults:\n  runtime: incus\nhosts:\n  vps:\n    ssh: user@host\n",
+			wantHint: "set defaults.runtime: podman",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := ParseGlobalManifest([]byte(tc.yaml))
+			if err == nil {
+				// defaults.runtime validates on ResolveBox.
+				lc := &LoadedConfig{Global: g}
+				g.Boxes = map[string]BoxSpec{"dev": {WorkloadSpec: WorkloadSpec{Image: strPtr("alpine:3.20")}}}
+				_, err = lc.ResolveBox("dev", true, CLIOverrides{})
+			}
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if spec.ExitCode(err) != spec.ExitUsageConfig {
+				t.Fatalf("exit code = %d, want 2 (%v)", spec.ExitCode(err), err)
+			}
+			if !strings.Contains(err.Error(), "Layer 3") {
+				t.Fatalf("error %q should mention Layer 3", err)
+			}
+			var se *spec.Error
+			if !errors.As(err, &se) || se.Hint != tc.wantHint {
+				t.Fatalf("hint = %q, want %q", se.Hint, tc.wantHint)
+			}
+		})
+	}
+
+	raw, err := JSONSchema(KindGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"incus"`) || strings.Contains(string(raw), `"docker"`) {
+		t.Fatalf("global JSON schema still accepts unimplemented runtimes")
+	}
+}
+
+func strPtr(s string) *string { return &s }

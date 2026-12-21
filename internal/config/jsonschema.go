@@ -185,7 +185,7 @@ func constrain(path string, s schema) {
 			s["enum"] = []string{"git", "manual", "push-on-up"}
 		}
 	case "runtime":
-		s["enum"] = []string{"podman", "incus", "docker"}
+		s["enum"] = []string{"podman"}
 	case "env":
 		if inService {
 			setItems(schema{"pattern": envLiteralJSON})

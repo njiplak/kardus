@@ -231,7 +231,7 @@ boxes:
 | `mcp.*` | map | deny all | recursive | Yes | **No** | **No** | Host and closed MCP action guardrails for Layer 4 `kardus-mcp`. |
 | `hosts.<name>.ssh` | string | none | replace | Yes | **No** | **No** | SSH target (`user@host`, `user@host:port`, or `~/.ssh/config` alias). |
 | `hosts.<name>.tags` | list | `[]` | replace | Yes | **No** | **No** | Capability tags matched by box `need` selectors. |
-| `hosts.<name>.runtime` | string | `podman` | replace | Yes | **No** | **No** | Runtime engine (`podman` in Layer 1, with `incus` or `docker` optional later). |
+| `hosts.<name>.runtime` | string | `podman` | replace | Yes | **No** | **No** | Runtime engine (`podman` only; `incus` is planned for Layer 3). |
 | `hosts.<name>.policy.*` | map | strict | recursive | Yes | **No** | **No** | Resource caps (combined box + sidecars), GPU approval, exposure, and registry rules. |
 | `project` | string | Git remote | replace | **No** | Yes | **No** | Readable project name stored in OCI labels. |
 | `templates.<name>` | map | none | recursive | Yes | Yes | Yes | Reusable box blueprint (`extends`, `image`, `shell`, `workdir`, limits, ports, env). |

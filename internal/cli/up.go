@@ -80,9 +80,6 @@ func (a *app) runUp(ctx context.Context, name string, o upOptions) error {
 	}
 	box := bt.box
 	res := upResult{Box: box.Identity.Box, ID: bt.id()}
-	for _, w := range config.Layer1Warnings(box, bt.lc.Global) {
-		a.warnf("%s", w)
-	}
 	if err := a.ensureTrust(box.Trust); err != nil {
 		return err
 	}
@@ -110,6 +107,11 @@ func (a *app) runUp(ctx context.Context, name string, o upOptions) error {
 	rpc, err := p.get(ctx, host)
 	if err != nil {
 		return err
+	}
+	if !rpc.Hello.Daemon {
+		for _, w := range config.Layer1Warnings(box, bt.lc.Global) {
+			a.warnf("%s", w)
+		}
 	}
 
 	var existing *protocol.BoxRecord
@@ -258,9 +260,6 @@ func (a *app) runUpDryRun(ctx context.Context, bt *boxTarget, o upOptions) error
 	box := bt.box
 	bt.sel.Prompt = nil
 	plan := upPlan{Box: box.Identity.Box, ID: bt.id(), Status: "not_created", Drift: []string{}, MissingEnv: missingEnv(box), SyncMode: box.Sync.Mode}
-	for _, w := range config.Layer1Warnings(box, bt.lc.Global) {
-		a.warnf("%s", w)
-	}
 	pending, err := a.trustPending(box.Trust)
 	if err != nil {
 		return err
@@ -281,6 +280,11 @@ func (a *app) runUpDryRun(ctx context.Context, bt *boxTarget, o upOptions) error
 	}
 	if plan.Host, err = a.placeBox(ctx, bt, p, loc); err != nil {
 		return err
+	}
+	if rpc, ok := p.conns[plan.Host]; !ok || !rpc.Hello.Daemon {
+		for _, w := range config.Layer1Warnings(box, bt.lc.Global) {
+			a.warnf("%s", w)
+		}
 	}
 
 	existing := loc != nil
